@@ -1,6 +1,6 @@
 # luci-app-modem-probe
 
-写给 OpenWrt / iStoreOS 软路由用的**中国电信中兴光猫** LuCI 管理面板。
+OpenWrt / iStoreOS 软路由用的**中国电信中兴光猫** LuCI 管理面板。
 
 起因很简单：折腾电信中兴光猫时，查光衰、看温度、关内置监控插件、改桥接/VLAN 每次都要手动连 Telnet 敲 `sendcmd` 很麻烦；顺手又把光猫里原本自带的 `m01-b01.ko` 流量探针剥掉了云端上报改成纯本地抓包展示，干脆打包成一个单二进制的 LuCI 插件放出来。
 
