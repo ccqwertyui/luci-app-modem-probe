@@ -1,0 +1,15 @@
+{
+	"luci-app-modem-probe": {
+		"description": "Grant permissions for Modem Probe Control Console",
+		"read": {
+			"file": {
+				"/usr/bin/modem-probe": [ "exec" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/bin/modem-probe": [ "exec" ]
+			}
+		}
+	}
+}

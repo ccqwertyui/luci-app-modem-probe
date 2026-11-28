@@ -1,0 +1,29 @@
+{
+  "__conf_init__": [
+    {
+      "subtype": "sys",
+      "action": "set_log",
+      "level": "info"
+    },
+    {
+      "subtype": "http",
+      "action": "write",
+      "period": 3
+    },
+    {
+      "subtype": "https",
+      "action": "write",
+      "period": 3
+    },
+    {
+      "subtype": "dns",
+      "action": "write",
+      "period": 3
+    },
+    {
+      "subtype": "tuple",
+      "action": "write",
+      "period": 5
+    }
+  ]
+}

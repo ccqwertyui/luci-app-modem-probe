@@ -1,0 +1,13 @@
+{
+	"admin/services/modem-probe": {
+		"title": "光猫控制面板",
+		"order": 62,
+		"action": {
+			"type": "view",
+			"path": "modem-probe/console"
+		},
+		"depends": {
+			"acl": [ "luci-app-modem-probe" ]
+		}
+	}
+}
