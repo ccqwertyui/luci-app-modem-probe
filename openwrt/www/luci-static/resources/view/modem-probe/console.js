@@ -280,12 +280,29 @@ return view.extend({
 	},
 
 	// ======================== TOP STATUS BAR ========================
+	explainOfflineError: function (rawErr) {
+		var s = String(rawErr || '').trim();
+		var lo = s.toLowerCase();
+		if (!s) return '尚未连通光猫 Telnet，请检查光猫 IP、Telnet 开关及账号密码。';
+		if (lo.indexOf('connection refused') >= 0) {
+			return '连接被拒绝（connection refused）：光猫尚未开启 Telnet（23 端口），或端口号不对。';
+		}
+		if (lo.indexOf('timeout') >= 0 || lo.indexOf('i/o timeout') >= 0 || lo.indexOf('no route') >= 0 || lo.indexOf('unreachable') >= 0) {
+			return '连接超时 / 网络不可达：软路由可能还没配通光猫同网段管理口（如 192.168.1.254），或光猫 IP 不正确。';
+		}
+		if (lo.indexOf('login') >= 0 || lo.indexOf('password') >= 0 || lo.indexOf('incorrect') >= 0 || lo.indexOf('auth') >= 0 || lo.indexOf('eof') >= 0) {
+			return 'Telnet 登录认证失败：账号或密码不对（默认尝试的是 root / Zte521，请改为你光猫实际的 Telnet 密码）。';
+		}
+		return '连接错误：' + s;
+	},
+
 	renderTopBar: function () {
 		var self = this;
 		var st = this.lastStatus || {};
 		var m = st.metrics || {};
 		var adm = this.lastAdmin || {};
 		var dev = adm.dev_info || {};
+		var cfg = this.lastConfig || {};
 		var rogues = m.rogue_plugins || [];
 
 		var connBadge = m.online ? badge('光猫在线', 'ok') : badge('光猫离线', 'bad');
@@ -311,10 +328,10 @@ return view.extend({
 			: '';
 
 		var caps = st.caps || this.lastCaps || {};
-		var hostDisp = st.modem_host || (this.lastConfig && this.lastConfig.modem_host) || '192.168.1.1';
+		var hostDisp = st.modem_host || cfg.modem_host || '192.168.1.1';
 		var modelDisp = dev.ModelName || caps.model_name || '中兴光猫';
 
-		return E('div', { 'class': 'mp-bar' }, [
+		var topBar = E('div', { 'class': 'mp-bar' }, [
 			E('div', { style: 'display:flex;flex-wrap:wrap;align-items:center;gap:6px;' }, [
 				E('strong', { style: 'margin-right:4px;' }, modelDisp + ' (' + hostDisp + ')'),
 				connBadge, ponBadge, probeBadge, rogueBadge, cheatBadge, sbBadge, hrBadge, polBadge, ufBadge
@@ -324,6 +341,7 @@ return view.extend({
 					'class': 'cbi-button cbi-button-apply',
 					'click': function () {
 						self.activeTab = 'settings';
+						self.rerenderTopBar();
 						self.rerenderTabBar();
 						self.rerenderTabBody();
 					}
@@ -351,6 +369,37 @@ return view.extend({
 				}, '重启光猫')
 			])
 		]);
+
+		if (m.online) return topBar;
+
+		var errHint = this.explainOfflineError(m.error || caps.error);
+		var isFirstRun = cfg.configured === false;
+		var banner = E('div', {
+			style: 'padding:11px 14px;border-radius:8px;margin-bottom:12px;border:1px solid rgba(217,119,6,.55);background:rgba(245,158,11,.10);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;'
+		}, [
+			E('div', { style: 'min-width:220px;flex:1 1 320px;line-height:1.55;' }, [
+				E('div', { style: 'font-weight:700;margin-bottom:2px;' },
+					isFirstRun
+						? '首次使用提示：尚未配置光猫 Telnet 连接'
+						: ('当前未连接到光猫（' + hostDisp + ':' + (cfg.modem_port || '23') + '）')
+				),
+				E('div', { style: 'font-size:12.5px;opacity:.92;' }, errHint),
+				E('div', { style: 'font-size:12px;opacity:.8;margin-top:2px;' },
+					'需先开启光猫 Telnet（23 端口），并在软路由接光猫的网口配置同网段静态地址（如 192.168.1.254），然后在「连接设置」填入光猫 IP 与 Telnet 账号密码。'
+				)
+			]),
+			this.activeTab !== 'settings' ? E('button', {
+				'class': 'cbi-button cbi-button-apply',
+				'click': function () {
+					self.activeTab = 'settings';
+					self.rerenderTopBar();
+					self.rerenderTabBar();
+					self.rerenderTabBody();
+				}
+			}, '前往填写账号密码 →') : ''
+		]);
+
+		return E('div', {}, [topBar, banner]);
 	},
 
 	// ======================== TAB 1: OVERVIEW ========================
@@ -3278,6 +3327,7 @@ return view.extend({
 				'class': 'mp-tab' + (self.activeTab === tb.id ? ' active' : ''),
 				'click': function () {
 					self.activeTab = tb.id;
+					self.rerenderTopBar();
 					self.rerenderTabBar();
 					self.rerenderTabBody();
 					if (tb.id === 'lab') {
@@ -3346,6 +3396,12 @@ return view.extend({
 			this.lastConfig = initial[4].config;
 			this.lastCaps = initial[4].caps;
 			this.syncCfgFormFromServer(initial[4].config);
+		}
+
+		// 首次安装尚未保存配置且默认凭据未能连上光猫时，自动切到「连接设置」页签引导用户填写
+		var initOnline = !!(this.lastStatus && this.lastStatus.metrics && this.lastStatus.metrics.online);
+		if (!initOnline && this.lastConfig && this.lastConfig.configured === false) {
+			this.activeTab = 'settings';
 		}
 
 		this.topBarMount = E('div', {});

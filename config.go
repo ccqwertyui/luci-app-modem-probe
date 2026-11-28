@@ -24,6 +24,7 @@ type AppConfig struct {
 	LandingPort  int    `json:"landing_port"`
 	ConfigPath   string `json:"config_path,omitempty"`
 	DetectedIP   string `json:"detected_ingest_ip,omitempty"`
+	Configured   bool   `json:"-"`
 }
 
 type ModemCapabilities struct {
@@ -97,6 +98,7 @@ func LoadAppConfig() AppConfig {
 	if b, err := os.ReadFile(fp); err == nil {
 		var disk AppConfig
 		if json.Unmarshal(b, &disk) == nil {
+			cfg.Configured = true
 			if strings.TrimSpace(disk.ModemHost) != "" {
 				cfg.ModemHost = strings.TrimSpace(disk.ModemHost)
 			}
@@ -186,6 +188,7 @@ func SaveAppConfig(in AppConfig) (AppConfig, error) {
 	}
 	cfg.ConfigPath = fp
 	cfg.DetectedIP = detectRouteLocalIP(cfg.ModemHost)
+	cfg.Configured = true
 	return cfg, nil
 }
 
@@ -195,6 +198,7 @@ func (c AppConfig) Redacted() map[string]interface{} {
 		"modem_port":         c.ModemPort,
 		"modem_user":         c.ModemUser,
 		"has_password":       c.ModemPass != "",
+		"configured":         c.Configured,
 		"ingest_addr":        c.IngestAddr,
 		"resolved_ingest":    resolveIngestHostPort(c),
 		"detected_ingest_ip": detectRouteLocalIP(c.ModemHost),
