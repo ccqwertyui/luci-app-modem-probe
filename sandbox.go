@@ -319,7 +319,7 @@ func (s *DeviceSandbox) Start(req SandboxStartReq) (map[string]interface{}, erro
 	s.blockDoT853 = req.BlockDoT853
 	s.customLanding = req.CustomLanding
 	if req.BypassCaptiveProbe == nil {
-		s.bypassCaptiveProbe = true
+		s.bypassCaptiveProbe = false
 	} else {
 		s.bypassCaptiveProbe = *req.BypassCaptiveProbe
 	}

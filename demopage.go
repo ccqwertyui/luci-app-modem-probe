@@ -623,6 +623,44 @@ func (s *DeviceSandbox) StartLandingServer() {
 		writeJSON(w, 200, map[string]interface{}{"ok": true, "landing": meta})
 	})
 
+	mux.HandleFunc("/__mp_alert", func(w http.ResponseWriter, r *http.Request) {
+		clientIP, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			clientIP = r.RemoteAddr
+		}
+		host := r.Host
+		if host == "" {
+			host = "192.168.1.1"
+		}
+		origParam := strings.TrimSpace(r.URL.Query().Get("orig"))
+		displayHost := host
+		displayURI := r.RequestURI
+		if origParam != "" {
+			if u, e := url.Parse(origParam); e == nil && u.Host != "" {
+				displayHost = u.Host
+				displayURI = u.RequestURI()
+			}
+		}
+		meta := LoadLandingMeta()
+		page := buildLandingHTML(meta, displayHost, displayURI, clientIP, time.Now().Format("2006-01-02 15:04:05"), false)
+		s.recordLandingLog(LandingLogEntry{
+			TS:       time.Now().Unix(),
+			ClientIP: clientIP,
+			Host:     host,
+			URI:      r.RequestURI,
+			Status:   http.StatusOK,
+			Note:     fmt.Sprintf("200 alert hasImg=%v", meta.HasImage),
+			UA:       r.UserAgent(),
+		})
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		w.Header().Set("Pragma", "no-cache")
+		w.Header().Set("Expires", "0")
+		w.Header().Set("Content-Length", strconv.Itoa(len(page)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(page))
+	})
+
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		clientIP, _, err := net.SplitHostPort(r.RemoteAddr)
 		if err != nil {
@@ -634,43 +672,66 @@ func (s *DeviceSandbox) StartLandingServer() {
 		}
 		isDirectLanding := strings.Contains(host, fmt.Sprintf(":%d", sandboxLandingPort)) || isLocalRouterHost(host)
 
-		// For hijacked HTTP requests (e.g. Android/vivo Captive Portal generate_204 or http://neverssl.com),
-		// return a standard HTTP 302 Found redirecting to the router's own local :19080 URL.
-		// This matches real ISP/Captive Portal gateways and prevents browsers (like vivo Browser / Chrome)
-		// from upgrading the original domain to HTTPS or bypassing UDP-53 via built-in DoH.
 		if !isDirectLanding {
 			origURL := "http://" + host + r.RequestURI
 			s.recordLandingHit(origURL)
 
-			redirIP := ""
-			if la, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); ok && la != nil && la.IP != nil {
-				if v4 := la.IP.To4(); v4 != nil && !v4.IsLoopback() && !v4.IsUnspecified() {
-					redirIP = v4.String()
-				}
+			// Replicate ZTE modem 192.168.1.1:80 exact behavior:
+			// Stay on port 80 (NEVER redirect to :19080 or another IP/port that Captive Portal browsers reject!)
+			// For generate_204/probe URLs, return 200 OK with relative meta-refresh to /__mp_alert (identical to modem's /cgi-bin/luci).
+			uriLow := strings.ToLower(r.URL.Path)
+			if strings.Contains(uriLow, "generate_204") || strings.Contains(uriLow, "hotspot-detect") || strings.Contains(uriLow, "connecttest") {
+				relTarget := "/__mp_alert?orig=" + url.QueryEscape(origURL)
+				metaPage := fmt.Sprintf(`<!DOCTYPE html>
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=UTF-8" />
+<meta http-equiv="refresh" content="0; URL=%s" />
+<meta http-equiv="pragma" content="no-cache">
+<meta http-equiv="Cache-Control" content="no-store, must-revalidate">
+<meta http-equiv="expires" content="0">
+<title>网络安全提示</title>
+</head>
+<body><a href="%s">正在跳转安全提示页...</a></body>
+</html>`, html.EscapeString(relTarget), html.EscapeString(relTarget))
+				s.recordLandingLog(LandingLogEntry{
+					TS:       time.Now().Unix(),
+					ClientIP: clientIP,
+					Host:     host,
+					URI:      r.RequestURI,
+					Status:   http.StatusOK,
+					Note:     "200 meta-refresh -> " + relTarget,
+					UA:       r.UserAgent(),
+				})
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+				w.Header().Set("Pragma", "no-cache")
+				w.Header().Set("Expires", "0")
+				w.Header().Set("Content-Length", strconv.Itoa(len(metaPage)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(metaPage))
+				return
 			}
-			if redirIP == "" {
-				redirIP = detectRouterLanIP()
-			}
-			target := fmt.Sprintf("http://%s:%d/?orig=%s", redirIP, sandboxLandingPort, url.QueryEscape(origURL))
+
+			// Direct hijacked HTTP page (e.g. http://neverssl.com): serve poster HTML directly on port 80 with explicit Content-Length
+			meta := LoadLandingMeta()
+			page := buildLandingHTML(meta, host, r.RequestURI, clientIP, time.Now().Format("2006-01-02 15:04:05"), false)
 			s.recordLandingLog(LandingLogEntry{
 				TS:       time.Now().Unix(),
 				ClientIP: clientIP,
 				Host:     host,
 				URI:      r.RequestURI,
-				Status:   http.StatusFound,
-				Note:     "302 -> " + target,
+				Status:   http.StatusOK,
+				Note:     fmt.Sprintf("200 direct-port80 hasImg=%v", meta.HasImage),
 				UA:       r.UserAgent(),
 			})
-			redirBody := fmt.Sprintf(`<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=%s"><title>正在跳转</title></head><body><a href="%s">点击查看访问提示</a></body></html>`, html.EscapeString(target), html.EscapeString(target))
-			w.Header().Set("Location", target)
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 			w.Header().Set("Pragma", "no-cache")
 			w.Header().Set("Expires", "0")
-			w.Header().Set("Content-Length", strconv.Itoa(len(redirBody)))
-			w.Header().Set("Connection", "close")
-			w.WriteHeader(http.StatusFound)
-			_, _ = w.Write([]byte(redirBody))
+			w.Header().Set("Content-Length", strconv.Itoa(len(page)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(page))
 			return
 		}
 
