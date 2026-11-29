@@ -413,6 +413,26 @@ return view.extend({
 		var wans = adm.wans || [];
 		var safs = adm.saf_plugins || [];
 		var trend = st.trend || [];
+		var telCfg = adm.telnet_cfg || {};
+		var telExitSec = parseInt(telCfg.ExitTime || '0', 10) || 0;
+		var needPersistTelnetWarn = !!adm.ok && (telCfg.Lan_Enable !== '1' || (telExitSec > 0 && telExitSec < 86400));
+		var telnetWarnBanner = needPersistTelnetWarn ? E('div', {
+			style: 'padding:10px 14px;border-radius:8px;margin-bottom:12px;border:1px solid rgba(217,119,6,.55);background:rgba(245,158,11,.10);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;'
+		}, [
+			E('div', { style: 'min-width:220px;flex:1 1 320px;line-height:1.5;font-size:12.5px;' }, [
+				E('strong', {}, '检测到当前光猫 Telnet 可能未永久固化'),
+				'（Lan_Enable=' + (telCfg.Lan_Enable || '0') + ' · 超时 ' + (telCfg.ExitTime || '-') + 's）。若当前使用工具开启的临时账号密码，光猫重启后会失去连接且临时密码失效。'
+			]),
+			E('button', {
+				'class': 'cbi-button cbi-button-apply',
+				'click': function () {
+					self.activeTab = 'lansec';
+					self.rerenderTopBar();
+					self.rerenderTabBar();
+					self.rerenderTabBody();
+				}
+			}, '前往 LAN 与安全固化永久 Telnet →')
+		]) : '';
 		var memAvailMB = m.mem_avail_kb ? (m.mem_avail_kb / 1024).toFixed(1) : '-';
 		var memTotalMB = m.mem_total_kb ? (m.mem_total_kb / 1024).toFixed(1) : '-';
 
@@ -594,7 +614,7 @@ return view.extend({
 			])
 		]);
 
-		return E('div', {}, [kpis, devCard, safCard, kernelCard, trendCard]);
+		return E('div', {}, [telnetWarnBanner, kpis, devCard, safCard, kernelCard, trendCard]);
 	},
 
 	// ======================== TAB 2: WAN & BRIDGE ========================
@@ -1163,16 +1183,23 @@ return view.extend({
 						? badge('当前 LAN Telnet 已开启 · 超时 ' + (tel.ExitTime || '-') + 's', 'ok')
 						: badge('当前 LAN Telnet 未固化', 'warn')
 				]),
+				E('div', {
+					style: 'padding:8px 11px;border-radius:6px;margin-bottom:8px;border:1px solid rgba(220,38,38,.45);background:rgba(220,38,38,.08);font-size:12px;line-height:1.55;'
+				}, [
+					E('strong', { style: 'color:#dc2626;' }, '防失联提醒：'),
+					'如果你当前是通过 ', E('code', {}, 'zteOnu'), ' 等工厂模式工具获取的', E('strong', {}, '临时动态账号密码'), '连入，光猫重启后临时密码会失效！固化时',
+					E('strong', {}, '必须同时填写下方的永久用户名/密码（或点击「填入常用默认 root / Zte521」）'), '；仅保存开关不会修改光猫原有密码，重启后将无法登录。'
+				]),
 				E('div', { 'class': 'mp-note', style: 'margin-bottom:8px;' },
-					'按当前光猫 TelnetCfg 表结构自动下发 Lan_Enable=1、防超时、最大连接数、安全等级及写闪存（若固件含 TS_Enable / Lan_EnableAfterOlt 也会一并固化；WAN 侧保持关闭）。若刚用工厂模式临时密码连入，建议同时填入永久账号密码。'),
+					'按当前光猫 TelnetCfg 表结构自动下发 Lan_Enable=1、防超时、最大连接数、安全等级及写闪存（若固件含 TS_Enable / Lan_EnableAfterOlt 也会一并固化；WAN 侧保持关闭）。'),
 				E('div', { 'class': 'mp-form-grid' }, [
 					E('div', { 'class': 'mp-field' }, [
-						E('label', {}, '永久 Telnet 用户名（可选，留空保持当前）'),
-						E('input', { id: 'tel-persist-user', type: 'text', placeholder: '例如 root（留空不修改）' })
+						E('label', {}, '永久 Telnet 用户名'),
+						E('input', { id: 'tel-persist-user', type: 'text', placeholder: '例如 root（留空则不改当前用户名）' })
 					]),
 					E('div', { 'class': 'mp-field' }, [
-						E('label', {}, '永久 Telnet 密码（可选，留空保持当前）'),
-						E('input', { id: 'tel-persist-pass', type: 'password', placeholder: '输入自定义密码或点下方预设' })
+						E('label', {}, '永久 Telnet 密码（临时登录必设新密码）'),
+						E('input', { id: 'tel-persist-pass', type: 'password', placeholder: '输入自定义永久密码或点下方预设' })
 					])
 				]),
 				E('div', { 'class': 'mp-row', style: 'margin-top:4px;margin-bottom:8px;flex-wrap:wrap;gap:12px;' }, [
@@ -1181,7 +1208,11 @@ return view.extend({
 						style: 'padding:2px 8px;font-size:12px;',
 						'click': function () {
 							document.getElementById('tel-persist-user').value = 'root';
-							document.getElementById('tel-persist-pass').value = 'Zte521';
+							var passEl = document.getElementById('tel-persist-pass');
+							passEl.value = 'Zte521';
+							passEl.style.borderColor = '';
+							var keepEl = document.getElementById('tel-persist-keep');
+							if (keepEl) keepEl.checked = false;
 						}
 					}, '填入常用默认 (root / Zte521)'),
 					E('label', { style: 'display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;' }, [
@@ -1193,7 +1224,11 @@ return view.extend({
 					]),
 					E('label', { style: 'display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;' }, [
 						E('input', { id: 'tel-persist-sync', type: 'checkbox', checked: 'checked' }),
-						'若修改账密，自动同步到本面板「连接设置」（防止重启失联）'
+						'自动同步新账密到本面板「连接设置」（防重启失联）'
+					]),
+					E('label', { style: 'display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;' }, [
+						E('input', { id: 'tel-persist-keep', type: 'checkbox' }),
+						'我确认光猫已有固定永久密码，本次仅固化开关（保留原密码不改）'
 					])
 				]),
 				E('div', { 'class': 'mp-row' }, [
@@ -1201,9 +1236,20 @@ return view.extend({
 						'class': 'cbi-button cbi-button-apply',
 						'click': ui.createHandlerFn(this, function () {
 							var pUser = document.getElementById('tel-persist-user').value.trim();
-							var pPass = document.getElementById('tel-persist-pass').value.trim();
+							var passEl = document.getElementById('tel-persist-pass');
+							var pPass = passEl.value.trim();
 							var pSync = !!document.getElementById('tel-persist-sync').checked;
+							var keepExisting = !!document.getElementById('tel-persist-keep').checked;
 							var exitVal = document.getElementById('tel-exit').value.trim() || '999999';
+							if (!pPass && !keepExisting) {
+								passEl.style.borderColor = '#dc2626';
+								passEl.focus();
+								ui.addNotification(null, E('p',
+									'请先填写要固化的永久 Telnet 密码（或点击「填入常用默认 (root / Zte521)」）！如果当前使用工厂模式临时密码，留空直接固化会导致重启后失联；如确认光猫已有固定密码无需修改，请先勾选「我确认光猫已有固定永久密码，本次仅固化开关」。'
+								), 'danger');
+								return;
+							}
+							passEl.style.borderColor = '';
 							var msg = '确认一键固化永久 Telnet 并写入光猫闪存？\n' +
 								'• 操作前自动创建配置快照备份\n' +
 								'• 固化 LAN 侧永久开启、防超时及连接数上限（WAN 侧保持关闭）\n';
@@ -1212,7 +1258,7 @@ return view.extend({
 									'，密码 ' + (pPass ? '已设定新密码' : '(保持不变)') +
 									(pSync ? '，并自动同步面板配置' : '') + '\n';
 							} else {
-								msg += '• 未填写新账号/密码：将保留光猫现有 Telnet 密码（若当前是工厂模式临时密码，建议先点「填入常用默认」或自填密码后再固化）。\n';
+								msg += '• 已勾选保留原密码：本次只固化开关与超时参数，不修改现有账号密码。\n';
 							}
 							if (!window.confirm(msg)) return;
 							return callApi('admin_lansec', {
@@ -1225,8 +1271,8 @@ return view.extend({
 								save_flash: true
 							}).then(function (r) {
 								if (r && r.ok) {
-									var passEl = document.getElementById('tel-persist-pass');
-									if (passEl) passEl.value = '';
+									var resetEl = document.getElementById('tel-persist-pass');
+									if (resetEl) resetEl.value = '';
 									var fieldsTxt = Array.isArray(r.applied_fields) && r.applied_fields.length
 										? ('写入字段：' + r.applied_fields.join(', '))
 										: '已写入闪存';
@@ -3058,7 +3104,7 @@ return view.extend({
 								self.syncCfgFormFromServer(self.lastConfig);
 								var online = r.caps && r.caps.online;
 								ui.addNotification(null, E('p', online
-									? ('配置已保存并成功连接光猫：' + (r.caps.model_name || '') + ' (' + (r.caps.arch || '') + ')')
+									? ('配置已保存并成功连接光猫：' + (r.caps.model_name || '') + ' (' + (r.caps.arch || '') + ')。如使用工具临时开启的 Telnet，请前往「LAN 与安全」固化永久 Telnet 与固定密码防止重启失效。')
 									: ('配置已保存，但连接光猫失败：' + ((r.caps && r.caps.error) || '请检查 IP/端口/密码及网线连通性'))),
 									online ? 'info' : 'warning');
 								return self.refreshAdmin();
