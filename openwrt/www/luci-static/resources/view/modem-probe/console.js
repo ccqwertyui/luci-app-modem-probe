@@ -1156,22 +1156,116 @@ return view.extend({
 					E('input', { id: 'tel-exit', type: 'text', value: tel.ExitTime || '999999' })
 				])
 			]),
-			E('button', {
-				'class': 'cbi-button cbi-button-apply',
-				'click': ui.createHandlerFn(this, function () {
-					var lanEn = document.getElementById('tel-lan').value;
-					if (lanEn === '0' && !window.confirm('警告：关闭 LAN 侧 Telnet 后本控制面板将无法继续连接光猫！确认关闭？')) return;
-					return callApi('admin_lansec', {
-						section: 'telnet', telnet_lan_enable: lanEn,
-						telnet_wan_enable: document.getElementById('tel-wan').value,
-						telnet_exit_time: document.getElementById('tel-exit').value,
-						save_flash: true
-					}).then(function (r) {
-						ui.addNotification(null, E('p', r.ok ? 'Telnet 设置已保存闪存。' : ('失败: ' + (r.error || ''))), r.ok ? 'info' : 'danger');
-						return self.refreshAdmin();
-					});
-				})
-			}, '保存 Telnet 设置')
+			E('div', { style: 'border-top:1px dashed rgba(148,163,184,.35);margin:10px 0;padding-top:10px;' }, [
+				E('div', { 'class': 'mp-row', style: 'justify-content:space-between;margin-bottom:6px;' }, [
+					E('strong', { style: 'font-size:12.5px;' }, '永久固化 Telnet（写入光猫闪存，防重启或 OLT 下发后关闭）'),
+					tel.Lan_Enable === '1'
+						? badge('当前 LAN Telnet 已开启 · 超时 ' + (tel.ExitTime || '-') + 's', 'ok')
+						: badge('当前 LAN Telnet 未固化', 'warn')
+				]),
+				E('div', { 'class': 'mp-note', style: 'margin-bottom:8px;' },
+					'按当前光猫 TelnetCfg 表结构自动下发 Lan_Enable=1、防超时、最大连接数、安全等级及写闪存（若固件含 TS_Enable / Lan_EnableAfterOlt 也会一并固化；WAN 侧保持关闭）。若刚用工厂模式临时密码连入，建议同时填入永久账号密码。'),
+				E('div', { 'class': 'mp-form-grid' }, [
+					E('div', { 'class': 'mp-field' }, [
+						E('label', {}, '永久 Telnet 用户名（可选，留空保持当前）'),
+						E('input', { id: 'tel-persist-user', type: 'text', placeholder: '例如 root（留空不修改）' })
+					]),
+					E('div', { 'class': 'mp-field' }, [
+						E('label', {}, '永久 Telnet 密码（可选，留空保持当前）'),
+						E('input', { id: 'tel-persist-pass', type: 'password', placeholder: '输入自定义密码或点下方预设' })
+					])
+				]),
+				E('div', { 'class': 'mp-row', style: 'margin-top:4px;margin-bottom:8px;flex-wrap:wrap;gap:12px;' }, [
+					E('button', {
+						'class': 'cbi-button',
+						style: 'padding:2px 8px;font-size:12px;',
+						'click': function () {
+							document.getElementById('tel-persist-user').value = 'root';
+							document.getElementById('tel-persist-pass').value = 'Zte521';
+						}
+					}, '填入常用默认 (root / Zte521)'),
+					E('label', { style: 'display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;' }, [
+						E('input', { id: 'tel-persist-show', type: 'checkbox', 'change': function (ev) {
+							var el = document.getElementById('tel-persist-pass');
+							if (el) el.type = ev.target.checked ? 'text' : 'password';
+						} }),
+						'显示密码'
+					]),
+					E('label', { style: 'display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;' }, [
+						E('input', { id: 'tel-persist-sync', type: 'checkbox', checked: 'checked' }),
+						'若修改账密，自动同步到本面板「连接设置」（防止重启失联）'
+					])
+				]),
+				E('div', { 'class': 'mp-row' }, [
+					E('button', {
+						'class': 'cbi-button cbi-button-apply',
+						'click': ui.createHandlerFn(this, function () {
+							var pUser = document.getElementById('tel-persist-user').value.trim();
+							var pPass = document.getElementById('tel-persist-pass').value.trim();
+							var pSync = !!document.getElementById('tel-persist-sync').checked;
+							var exitVal = document.getElementById('tel-exit').value.trim() || '999999';
+							var msg = '确认一键固化永久 Telnet 并写入光猫闪存？\n' +
+								'• 操作前自动创建配置快照备份\n' +
+								'• 固化 LAN 侧永久开启、防超时及连接数上限（WAN 侧保持关闭）\n';
+							if (pUser || pPass) {
+								msg += '• 同步固化 Telnet 凭据：用户名 ' + (pUser || '(保持不变)') +
+									'，密码 ' + (pPass ? '已设定新密码' : '(保持不变)') +
+									(pSync ? '，并自动同步面板配置' : '') + '\n';
+							} else {
+								msg += '• 未填写新账号/密码：将保留光猫现有 Telnet 密码（若当前是工厂模式临时密码，建议先点「填入常用默认」或自填密码后再固化）。\n';
+							}
+							if (!window.confirm(msg)) return;
+							return callApi('admin_lansec', {
+								section: 'telnet_persist',
+								telnet_user: pUser,
+								telnet_pass: pPass,
+								telnet_exit_time: exitVal,
+								telnet_wan_enable: '0',
+								telnet_sync_panel: pSync,
+								save_flash: true
+							}).then(function (r) {
+								if (r && r.ok) {
+									var passEl = document.getElementById('tel-persist-pass');
+									if (passEl) passEl.value = '';
+									var fieldsTxt = Array.isArray(r.applied_fields) && r.applied_fields.length
+										? ('写入字段：' + r.applied_fields.join(', '))
+										: '已写入闪存';
+									var syncTxt = r.panel_synced ? '；本面板连接凭据已同步更新' : '';
+									var snapTxt = r.snapshot_id ? ('（快照: ' + r.snapshot_id + '）') : '';
+									ui.addNotification(null, E('p', '永久 Telnet 已固化并保存闪存！' + fieldsTxt + syncTxt + snapTxt), 'info');
+									if (r.panel_synced) {
+										callApi('cfg_get').then(function (cr) {
+											if (cr && cr.ok && cr.config) {
+												self.lastConfig = cr.config;
+												self.syncCfgFormFromServer(cr.config);
+											}
+										});
+									}
+								} else {
+									ui.addNotification(null, E('p', '固化失败: ' + ((r && r.error) || '未知错误')), 'danger');
+								}
+								return self.refreshAdmin();
+							});
+						})
+					}, '一键固化永久 Telnet (写闪存)'),
+					E('button', {
+						'class': 'cbi-button cbi-button-action',
+						'click': ui.createHandlerFn(this, function () {
+							var lanEn = document.getElementById('tel-lan').value;
+							if (lanEn === '0' && !window.confirm('警告：关闭 LAN 侧 Telnet 后本控制面板将无法继续连接光猫！确认关闭？')) return;
+							return callApi('admin_lansec', {
+								section: 'telnet', telnet_lan_enable: lanEn,
+								telnet_wan_enable: document.getElementById('tel-wan').value,
+								telnet_exit_time: document.getElementById('tel-exit').value,
+								save_flash: true
+							}).then(function (r) {
+								ui.addNotification(null, E('p', r.ok ? 'Telnet 基础开关设置已保存闪存。' : ('失败: ' + (r.error || ''))), r.ok ? 'info' : 'danger');
+								return self.refreshAdmin();
+							});
+						})
+					}, '保存基础开关 / 超时')
+				])
+			])
 		]);
 
 		var lanDhcpCard = E('div', { 'class': 'mp-card' }, [

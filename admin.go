@@ -1242,6 +1242,10 @@ type LANSecReq struct {
 	TelnetLanEnable string `json:"telnet_lan_enable"`
 	TelnetWanEnable string `json:"telnet_wan_enable"`
 	TelnetExitTime  string `json:"telnet_exit_time"`
+	TelnetUser      string `json:"telnet_user"`
+	TelnetPass      string `json:"telnet_pass"`
+	TelnetMaxCon    string `json:"telnet_max_con"`
+	TelnetSyncPanel bool   `json:"telnet_sync_panel"`
 	// DMZ / UPnP
 	DMZEnable string `json:"dmz_enable"`
 	DMZHost   string `json:"dmz_host"`
@@ -1256,6 +1260,113 @@ type LANSecReq struct {
 	BridgePower string `json:"bridge_power"`
 
 	SaveFlash bool `json:"save_flash"`
+}
+
+func validatePersistTelnetCreds(rawUser, rawPass string) (string, string, error) {
+	u := strings.TrimSpace(rawUser)
+	if u == "******" {
+		return "", "", errors.New("无效的 Telnet 用户名")
+	}
+	if u != "" {
+		var err error
+		if u, err = sanitizeVal(u, 64); err != nil {
+			return "", "", fmt.Errorf("Telnet 用户名不合法: %v", err)
+		}
+	}
+	p := strings.TrimSpace(rawPass)
+	if p == "******" {
+		return "", "", errors.New("无效的 Telnet 密码")
+	}
+	if p != "" {
+		var err error
+		if p, err = sanitizeVal(p, 64); err != nil {
+			return "", "", fmt.Errorf("Telnet 密码不合法: %v", err)
+		}
+	}
+	return u, p, nil
+}
+
+// buildPersistTelnetCmds generates sendcmd DB set commands tailored to the
+// columns actually present in TelnetCfg Row 0, avoiding errors across ZTE firmware variants.
+func buildPersistTelnetCmds(existingFields map[string]string, user, pass string, req LANSecReq) ([]string, []string) {
+	exitTime := "999999"
+	if et := strings.TrimSpace(req.TelnetExitTime); et != "" {
+		if n, err := strconv.Atoi(et); err == nil && n >= 60 && n <= 9999999 {
+			exitTime = strconv.Itoa(n)
+		}
+	}
+	maxCon := "99"
+	if mc := strings.TrimSpace(req.TelnetMaxCon); mc != "" {
+		if n, err := strconv.Atoi(mc); err == nil && n >= 1 && n <= 99 {
+			maxCon = strconv.Itoa(n)
+		}
+	}
+	wanEnable := "0"
+	if req.TelnetWanEnable == "1" {
+		wanEnable = "1"
+	}
+
+	hasSchema := len(existingFields) > 0
+	has := func(col string) bool {
+		if !hasSchema {
+			return false
+		}
+		_, ok := existingFields[col]
+		return ok
+	}
+
+	type colSpec struct {
+		col    string
+		val    string
+		quoted bool
+		always bool // included even if schema probing yielded empty table
+	}
+	specs := []colSpec{
+		{col: "Lan_Enable", val: "1", always: true},
+		{col: "TS_Enable", val: "1"},
+		{col: "Lan_EnableAfterOlt", val: "1"},
+		{col: "Wan_Enable", val: wanEnable, always: true},
+		{col: "Max_Con_Num", val: maxCon},
+		{col: "ExitTime", val: exitTime, always: true},
+		{col: "CloseServerTime", val: "9999999"},
+		{col: "InitSecLvl", val: "3"},
+	}
+	if user != "" {
+		specs = append(specs,
+			colSpec{col: "TSLan_UName", val: user, quoted: true, always: true},
+			colSpec{col: "TS_UName", val: user, quoted: true, always: true},
+		)
+	}
+	if pass != "" {
+		specs = append(specs,
+			colSpec{col: "TSLan_UPwd", val: pass, quoted: true, always: true},
+			colSpec{col: "TS_UPwd", val: pass, quoted: true, always: true},
+		)
+	}
+
+	cmds := make([]string, 0, len(specs)+1)
+	applied := make([]string, 0, len(specs))
+	for _, s := range specs {
+		if hasSchema {
+			if !has(s.col) {
+				continue
+			}
+		} else if !s.always {
+			continue
+		}
+		v := s.val
+		if s.quoted {
+			v = shQuote(v)
+		}
+		cmd := fmt.Sprintf("sendcmd 1 DB set TelnetCfg 0 %s %s", s.col, v)
+		if !hasSchema {
+			cmd += " 2>/dev/null || true"
+		}
+		cmds = append(cmds, cmd)
+		applied = append(applied, s.col)
+	}
+	cmds = append(cmds, "sendcmd 1 DB save")
+	return cmds, applied
 }
 
 func (m *ModemClient) UpdateLANSec(req LANSecReq) (map[string]interface{}, error) {
@@ -1338,6 +1449,47 @@ func (m *ModemClient) UpdateLANSec(req LANSecReq) (map[string]interface{}, error
 				cmds = append(cmds, fmt.Sprintf("sendcmd 1 DB set TelnetCfg 0 ExitTime %d", n))
 			}
 		}
+	case "telnet_persist":
+		user, pass, err := validatePersistTelnetCreds(req.TelnetUser, req.TelnetPass)
+		if err != nil {
+			return nil, err
+		}
+
+		snap, _ := m.CreateAdminSnapshot("固化永久Telnet前自动备份")
+		rawTel, err := m.execTelnet("sendcmd 1 DB p TelnetCfg 2>/dev/null", 8*time.Second)
+		if err != nil {
+			return nil, fmt.Errorf("读取光猫 TelnetCfg 表失败: %v", err)
+		}
+		rows := parseSendcmdTable(rawTel)
+		var existingFields map[string]string
+		if len(rows) > 0 {
+			existingFields = rows[0].Fields
+		}
+		persistCmds, applied := buildPersistTelnetCmds(existingFields, user, pass, req)
+		out, err := m.execTelnet(strings.Join(persistCmds, "; "), 12*time.Second)
+		panelSynced := false
+		if err == nil && req.TelnetSyncPanel && (user != "" || pass != "") {
+			cur := LoadAppConfig()
+			if user != "" {
+				cur.ModemUser = user
+			}
+			if pass != "" {
+				cur.ModemPass = pass
+			}
+			if saved, serr := SaveAppConfig(cur); serr == nil {
+				m.UpdateConnection(saved)
+				panelSynced = true
+			}
+		}
+		return map[string]interface{}{
+			"ok":             err == nil,
+			"saved_flash":    true,
+			"need_reboot":    false,
+			"snapshot_id":    snap.ID,
+			"applied_fields": applied,
+			"panel_synced":   panelSynced,
+			"output":         out,
+		}, err
 	case "dmz":
 		if req.DMZEnable == "0" || req.DMZEnable == "1" {
 			cmds = append(cmds, fmt.Sprintf("sendcmd 1 DB set FWDMZ 0 Enable %s", req.DMZEnable))
