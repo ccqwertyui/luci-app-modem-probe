@@ -676,40 +676,36 @@ func (s *DeviceSandbox) StartLandingServer() {
 			origURL := "http://" + host + r.RequestURI
 			s.recordLandingHit(origURL)
 
-			// Replicate ZTE modem 192.168.1.1:80 exact behavior:
-			// Stay on port 80 (NEVER redirect to :19080 or another IP/port that Captive Portal browsers reject!)
-			// For generate_204/probe URLs, return 200 OK with relative meta-refresh to /__mp_alert (identical to modem's /cgi-bin/luci).
+			// Standard Captive Portal (RFC / Android NetworkMonitor) flow:
+			// Return HTTP 302 Found pointing to http://<modemIP>/__mp_alert?orig=... (pure IPv4 + standard port 80!).
+			// Since nftables transparently redirects (target_ip -> modemIP:80) to :19080,
+			// the client stays on standard port 80 with zero DNS lookup, zero HTTPS upgrade, and zero non-standard port block!
 			uriLow := strings.ToLower(r.URL.Path)
 			if strings.Contains(uriLow, "generate_204") || strings.Contains(uriLow, "hotspot-detect") || strings.Contains(uriLow, "connecttest") {
-				relTarget := "/__mp_alert?orig=" + url.QueryEscape(origURL)
-				metaPage := fmt.Sprintf(`<!DOCTYPE html>
-<html>
-<head>
-<meta http-equiv="Content-Type" content="text/html; charset=UTF-8" />
-<meta http-equiv="refresh" content="0; URL=%s" />
-<meta http-equiv="pragma" content="no-cache">
-<meta http-equiv="Cache-Control" content="no-store, must-revalidate">
-<meta http-equiv="expires" content="0">
-<title>网络安全提示</title>
-</head>
-<body><a href="%s">正在跳转安全提示页...</a></body>
-</html>`, html.EscapeString(relTarget), html.EscapeString(relTarget))
+				modemIP := "192.168.1.1"
+				if s.modem != nil && s.modem.host != "" {
+					modemIP = s.modem.host
+				}
+				target := fmt.Sprintf("http://%s/__mp_alert?orig=%s", modemIP, url.QueryEscape(origURL))
+				redirBody := fmt.Sprintf(`<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=%s"><title>网络安全提示</title></head><body><a href="%s">点击查看安全提示</a></body></html>`, html.EscapeString(target), html.EscapeString(target))
 				s.recordLandingLog(LandingLogEntry{
 					TS:       time.Now().Unix(),
 					ClientIP: clientIP,
 					Host:     host,
 					URI:      r.RequestURI,
-					Status:   http.StatusOK,
-					Note:     "200 meta-refresh -> " + relTarget,
+					Status:   http.StatusFound,
+					Note:     "302-port80 -> " + target,
 					UA:       r.UserAgent(),
 				})
+				w.Header().Set("Location", target)
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
 				w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 				w.Header().Set("Pragma", "no-cache")
 				w.Header().Set("Expires", "0")
-				w.Header().Set("Content-Length", strconv.Itoa(len(metaPage)))
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte(metaPage))
+				w.Header().Set("Content-Length", strconv.Itoa(len(redirBody)))
+				w.Header().Set("Connection", "close")
+				w.WriteHeader(http.StatusFound)
+				_, _ = w.Write([]byte(redirBody))
 				return
 			}
 
