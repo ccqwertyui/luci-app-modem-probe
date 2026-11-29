@@ -28,11 +28,11 @@ OpenWrt / iStoreOS 软路由用的中兴光猫 LuCI 控制面板，通过 Telnet
 
 - **`.run`（推荐）**：iStoreOS 可直接在商店「手动安装」拖入；SSH 安装：
   ```sh
-  sh /tmp/luci-app-modem-probe_1.0.0_x86_64.run
-  # 卸载：sh /tmp/luci-app-modem-probe_1.0.0_x86_64.run --uninstall
+  sh /tmp/luci-app-modem-probe_1.0.1_x86_64.run
+  # 卸载：sh /tmp/luci-app-modem-probe_1.0.1_x86_64.run --uninstall
   ```
-- **`.apk`（OpenWrt 25.12+ / apk 版系统）**：`apk add --allow-untrusted /tmp/luci-app-modem-probe_1.0.0_x86_64.apk`
-- **`.ipk`（传统 opkg 系统）**：`opkg install /tmp/luci-app-modem-probe_1.0.0_x86_64.ipk`
+- **`.apk`（OpenWrt 25.12+ / apk 版系统）**：`apk add --allow-untrusted /tmp/luci-app-modem-probe_1.0.1_x86_64.apk`
+- **`.ipk`（传统 opkg 系统）**：`opkg install /tmp/luci-app-modem-probe_1.0.1_x86_64.ipk`
 
 装完刷新浏览器，打开 **服务 → 光猫控制面板 → 连接设置**，填入光猫 IP、Telnet 端口和账号密码保存连接即可（回连监听地址可留空，由软路由自动探测；配置保存在 `/etc/modem-probe/config.json`，权限 `0600`）。
 
