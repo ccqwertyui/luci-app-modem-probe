@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -631,17 +632,59 @@ func (s *DeviceSandbox) StartLandingServer() {
 		if host == "" {
 			host = "192.168.1.1"
 		}
-		isPreview := strings.Contains(host, fmt.Sprintf(":%d", sandboxLandingPort)) || isLocalRouterHost(host)
-		if !isPreview {
-			s.recordLandingHit("http://" + host + r.RequestURI)
+		isDirectLanding := strings.Contains(host, fmt.Sprintf(":%d", sandboxLandingPort)) || isLocalRouterHost(host)
+
+		// For hijacked HTTP requests (e.g. Android/vivo Captive Portal generate_204 or http://neverssl.com),
+		// return a standard HTTP 302 Found redirecting to the router's own local :19080 URL.
+		// This matches real ISP/Captive Portal gateways and prevents browsers (like vivo Browser / Chrome)
+		// from upgrading the original domain to HTTPS or bypassing UDP-53 via built-in DoH.
+		if !isDirectLanding {
+			origURL := "http://" + host + r.RequestURI
+			s.recordLandingHit(origURL)
+
+			redirIP := ""
+			if la, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); ok && la != nil && la.IP != nil {
+				if v4 := la.IP.To4(); v4 != nil && !v4.IsLoopback() && !v4.IsUnspecified() {
+					redirIP = v4.String()
+				}
+			}
+			if redirIP == "" {
+				redirIP = detectRouterLanIP()
+			}
+			target := fmt.Sprintf("http://%s:%d/?orig=%s", redirIP, sandboxLandingPort, url.QueryEscape(origURL))
+			redirBody := fmt.Sprintf(`<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=%s"><title>正在跳转</title></head><body><a href="%s">点击查看访问提示</a></body></html>`, html.EscapeString(target), html.EscapeString(target))
+			w.Header().Set("Location", target)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+			w.Header().Set("Pragma", "no-cache")
+			w.Header().Set("Expires", "0")
+			w.Header().Set("Content-Length", strconv.Itoa(len(redirBody)))
+			w.Header().Set("Connection", "close")
+			w.WriteHeader(http.StatusFound)
+			_, _ = w.Write([]byte(redirBody))
+			return
 		}
+
+		origParam := strings.TrimSpace(r.URL.Query().Get("orig"))
+		isPreview := origParam == ""
+		displayHost := host
+		displayURI := r.RequestURI
+		if origParam != "" {
+			if u, e := url.Parse(origParam); e == nil && u.Host != "" {
+				displayHost = u.Host
+				displayURI = u.RequestURI()
+			}
+		}
+
 		meta := LoadLandingMeta()
+		page := buildLandingHTML(meta, displayHost, displayURI, clientIP, time.Now().Format("2006-01-02 15:04:05"), isPreview)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 		w.Header().Set("Pragma", "no-cache")
 		w.Header().Set("Expires", "0")
+		w.Header().Set("Content-Length", strconv.Itoa(len(page)))
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(buildLandingHTML(meta, host, r.RequestURI, clientIP, time.Now().Format("2006-01-02 15:04:05"), isPreview)))
+		_, _ = w.Write([]byte(page))
 	})
 
 	addr := fmt.Sprintf(":%d", sandboxLandingPort)
