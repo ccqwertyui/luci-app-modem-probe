@@ -96,12 +96,16 @@ func isLocalRouterHost(host string) bool {
 	return false
 }
 
+func landingStoreDir() string {
+	return filepath.Dir(configFilePath())
+}
+
 func customLandingImgPath() string {
-	return filepath.Join(envOr("BUNDLE_DIR", defaultBundleDir), "custom_landing.img")
+	return filepath.Join(landingStoreDir(), "custom_landing.img")
 }
 
 func customLandingMetaPath() string {
-	return filepath.Join(envOr("BUNDLE_DIR", defaultBundleDir), "custom_landing.json")
+	return filepath.Join(landingStoreDir(), "custom_landing.json")
 }
 
 func LoadLandingMeta() LandingMeta {

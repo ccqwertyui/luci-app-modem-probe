@@ -1807,7 +1807,7 @@ return view.extend({
 						: badge('光猫 dnscheat=0', 'ok')
 				])
 			]),
-			E('div', { 'class': 'mp-note' }, '仅将选定单台设备（如平板/手机）的 DNS 临时直出 pppoe-wan 发往公网明文 UDP-53，由光猫内核 dnscheat 真劫持返回 192.168.1.1，家里其他设备零影响。测试时平板若开启了系统「私人 DNS」请临时关闭，用浏览器打开下方 HTTP 链接即可亲眼看到跳转「中国电信智能网关」。'),
+			E('div', { 'class': 'mp-note' }, '仅将选定单台设备（如平板/手机）的 DNS 临时直出 pppoe-wan 发往公网明文 UDP-53，由光猫内核 dnscheat 真劫持返回 192.168.1.1，家里其他设备零影响。注意：仅明文 HTTP 网址（如 http://neverssl.com、http://example.com）会直接弹出海报/网关页；HTTPS 加密网站（如百度/B站等 443 端口）因 TLS 证书校验机制必然显示网络错误，属于正常现象。'),
 			E('div', { 'class': 'mp-form-grid' }, [
 				E('div', { 'class': 'mp-field' }, [
 					E('label', {}, '目标内网设备（仅对此设备生效）'),

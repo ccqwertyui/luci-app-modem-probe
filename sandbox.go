@@ -440,12 +440,18 @@ func installSandboxNftRules(ipStr, mac, modemIP string, blockDoT, customLanding 
 		// ONLY redirects this single device's HTTP traffic that the modem ALREADY hijacked to modemIP:80
 		script.WriteString(fmt.Sprintf("add rule inet modem_probe prerouting_nat ip saddr %s ip daddr %s tcp dport 80 counter redirect to :%d comment \"%s\"\n", ipStr, modemIP, sandboxLandingPort, sandboxNftComment))
 	}
-	if blockDoT {
+	if blockDoT || customLanding {
 		script.WriteString("add chain inet modem_probe prerouting_filter { type filter hook prerouting priority -170; policy accept; }\n")
+	}
+	if blockDoT {
 		script.WriteString(fmt.Sprintf("add rule inet modem_probe prerouting_filter ip saddr %s tcp dport 853 counter reject comment \"%s\"\n", ipStr, sandboxNftComment))
 		if mac != "" {
 			script.WriteString(fmt.Sprintf("add rule inet modem_probe prerouting_filter ether saddr %s tcp dport 853 counter reject comment \"%s\"\n", mac, sandboxNftComment))
 		}
+	}
+	if customLanding {
+		// Fast TCP RST on hijacked 443 so browsers don't hang waiting for modem HTTPS timeout (and HTTPS-First can offer HTTP fallback immediately)
+		script.WriteString(fmt.Sprintf("add rule inet modem_probe prerouting_filter ip saddr %s ip daddr %s tcp dport 443 counter reject with tcp reset comment \"%s\"\n", ipStr, modemIP, sandboxNftComment))
 	}
 
 	cmd := exec.Command("nft", "-f", "-")
@@ -573,6 +579,24 @@ func (s *DeviceSandbox) handleQuery(pc *net.UDPConn, clientAddr *net.UDPAddr, pk
 		upAddr   string
 	)
 	if usePlainWAN {
+		if qtype != 1 {
+			// Modem kernel dnscheat blindly injects an IPv4 A record even into AAAA/HTTPS queries,
+			// which breaks strict Android/iOS resolvers. Return a clean empty NOERROR for non-A queries
+			// so the client cleanly uses the hijacked IPv4 A record (192.168.1.1).
+			outResp := buildEmptyNoErrorDNS(cleanPkt)
+			_, _ = pc.WriteToUDP(outResp, clientAddr)
+			s.recordLog(SandboxLogEntry{
+				TS:       time.Now().Unix(),
+				ClientIP: clientAddr.IP.String(),
+				Domain:   qname,
+				QType:    dnsTypeName(qtype),
+				Route:    "沙盒抑制非A记录",
+				Upstream: "local-nodata",
+				IPs:      []string{},
+				RTTMs:    time.Since(t0).Milliseconds(),
+			})
+			return
+		}
 		upAddr = upIP + ":53"
 		routeLbl = "PPPoE明文直出"
 		// Send clean RFC-1035 packet (ARCOUNT=0) so modem dns_rsp_pkt_send produces a 100% valid response accepted by Android/iOS!
@@ -738,6 +762,21 @@ func rewriteDNSAnswerTTL(resp []byte, newTTL uint32) []byte {
 		binary.BigEndian.PutUint32(out[pos+4:pos+8], newTTL)
 		rdlen := int(binary.BigEndian.Uint16(out[pos+8 : pos+10]))
 		pos += 10 + rdlen
+	}
+	return out
+}
+
+func buildEmptyNoErrorDNS(cleanQuery []byte) []byte {
+	out := make([]byte, len(cleanQuery))
+	copy(out, cleanQuery)
+	if len(out) >= 12 {
+		// QR=1 (response), preserve RD bit, set RA=1, RCODE=0 (NOERROR)
+		out[2] = (out[2] & 0x01) | 0x80
+		out[3] = 0x80
+		// ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
+		binary.BigEndian.PutUint16(out[6:8], 0)
+		binary.BigEndian.PutUint16(out[8:10], 0)
+		binary.BigEndian.PutUint16(out[10:12], 0)
 	}
 	return out
 }
