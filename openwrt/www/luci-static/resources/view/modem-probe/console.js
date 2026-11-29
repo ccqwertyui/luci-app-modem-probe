@@ -158,6 +158,7 @@ return view.extend({
 		rewrite_ttl_5s: true,
 		block_dot_853: true,
 		custom_landing: true,
+		bypass_captive_probe: true,
 		rand_host: 'test-' + Math.floor(1000 + Math.random() * 9000) + '.neverssl.com'
 	},
 	mxCfg: {
@@ -1906,9 +1907,12 @@ return view.extend({
 					c3.checked = !!sbCfg.rewrite_ttl_5s;
 					var c4 = E('input', { type: 'checkbox', 'change': function (ev) { sbCfg.custom_landing = ev.target.checked; } });
 					c4.checked = !!sbCfg.custom_landing;
+					var c5 = E('input', { type: 'checkbox', 'change': function (ev) { sbCfg.bypass_captive_probe = ev.target.checked; } });
+					c5.checked = sbCfg.bypass_captive_probe !== false;
 					return E('div', { style: 'display:flex;flex-wrap:wrap;gap:12px 16px;' }, [
 						E('label', { style: 'display:inline-flex;align-items:center;gap:4px;' }, [c1, '同步开启光猫 dnscheat']),
 						E('label', { style: 'display:inline-flex;align-items:center;gap:4px;' }, [c4, '命中后展示「反诈合规提醒海报页」（否则直达光猫原页）']),
+						E('label', { style: 'display:inline-flex;align-items:center;gap:4px;' }, [c5, '放行系统联网心跳（防安卓/vivo 判无网导致浏览器报网络异常）']),
 						E('label', { style: 'display:inline-flex;align-items:center;gap:4px;' }, [c2, '临时拦截该设备 DoT(853) 防绕过']),
 						E('label', { style: 'display:inline-flex;align-items:center;gap:4px;' }, [c3, '防缓存污染（回包 TTL 改 5 秒，取消则保留原生 3600 秒）'])
 					]);
@@ -2029,7 +2033,8 @@ return view.extend({
 							enable_dnscheat: !!sbCfg.enable_dnscheat,
 							rewrite_ttl_5s: !!sbCfg.rewrite_ttl_5s,
 							block_dot_853: !!sbCfg.block_dot_853,
-							custom_landing: !!sbCfg.custom_landing
+							custom_landing: !!sbCfg.custom_landing,
+							bypass_captive_probe: sbCfg.bypass_captive_probe !== false
 						}).then(function (r) {
 							ui.addNotification(null, E('p', r.ok
 								? ('已对 ' + (devObj.name || ip) + ' 开启单机劫持体验（' + fmtDur(dur) + '后自动恢复），现在可在平板浏览器打开 http://neverssl.com 或随机测试网址验证。')

@@ -652,6 +652,15 @@ func (s *DeviceSandbox) StartLandingServer() {
 				redirIP = detectRouterLanIP()
 			}
 			target := fmt.Sprintf("http://%s:%d/?orig=%s", redirIP, sandboxLandingPort, url.QueryEscape(origURL))
+			s.recordLandingLog(LandingLogEntry{
+				TS:       time.Now().Unix(),
+				ClientIP: clientIP,
+				Host:     host,
+				URI:      r.RequestURI,
+				Status:   http.StatusFound,
+				Note:     "302 -> " + target,
+				UA:       r.UserAgent(),
+			})
 			redirBody := fmt.Sprintf(`<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=%s"><title>正在跳转</title></head><body><a href="%s">点击查看访问提示</a></body></html>`, html.EscapeString(target), html.EscapeString(target))
 			w.Header().Set("Location", target)
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -678,6 +687,15 @@ func (s *DeviceSandbox) StartLandingServer() {
 
 		meta := LoadLandingMeta()
 		page := buildLandingHTML(meta, displayHost, displayURI, clientIP, time.Now().Format("2006-01-02 15:04:05"), isPreview)
+		s.recordLandingLog(LandingLogEntry{
+			TS:       time.Now().Unix(),
+			ClientIP: clientIP,
+			Host:     host,
+			URI:      r.RequestURI,
+			Status:   http.StatusOK,
+			Note:     fmt.Sprintf("200 preview=%v hasImg=%v", isPreview, meta.HasImage),
+			UA:       r.UserAgent(),
+		})
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 		w.Header().Set("Pragma", "no-cache")

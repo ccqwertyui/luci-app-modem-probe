@@ -39,10 +39,21 @@ type SandboxStartReq struct {
 	Mode           string `json:"mode"`         // "all" | "split" | "single"
 	UpstreamDNS    string `json:"upstream_dns"` // e.g. "223.5.5.5" or "isp"
 	TestDomain     string `json:"test_domain"`  // used in "single" mode
-	EnableDnsCheat bool   `json:"enable_dnscheat"`
-	RewriteTTL5s   bool   `json:"rewrite_ttl_5s"`
-	BlockDoT853    bool   `json:"block_dot_853"`
-	CustomLanding  bool   `json:"custom_landing"`
+	EnableDnsCheat     bool   `json:"enable_dnscheat"`
+	RewriteTTL5s       bool   `json:"rewrite_ttl_5s"`
+	BlockDoT853        bool   `json:"block_dot_853"`
+	CustomLanding      bool   `json:"custom_landing"`
+	BypassCaptiveProbe *bool  `json:"bypass_captive_probe,omitempty"`
+}
+
+type LandingLogEntry struct {
+	TS       int64  `json:"ts"`
+	ClientIP string `json:"client_ip"`
+	Host     string `json:"host"`
+	URI      string `json:"uri"`
+	Status   int    `json:"status"`
+	Note     string `json:"note,omitempty"`
+	UA       string `json:"ua,omitempty"`
 }
 
 type SandboxLogEntry struct {
@@ -71,23 +82,26 @@ type DeviceSandbox struct {
 	mode            string
 	upstreamDNS     string
 	testDomain      string
-	enableDnsCheat  bool
-	rewriteTTL5s    bool
-	blockDoT853     bool
-	customLanding   bool
-	startedAt       int64
-	expiresAt       int64
-	totalQueries    int64
-	hijackedQueries int64
-	landingHits     int64
-	lastLandingURL  string
-	logs            []SandboxLogEntry
+	enableDnsCheat     bool
+	rewriteTTL5s       bool
+	blockDoT853        bool
+	customLanding      bool
+	bypassCaptiveProbe bool
+	startedAt          int64
+	expiresAt          int64
+	totalQueries       int64
+	hijackedQueries    int64
+	landingHits        int64
+	lastLandingURL     string
+	logs               []SandboxLogEntry
+	landingLogs        []LandingLogEntry
 }
 
 func NewDeviceSandbox(m *ModemClient) *DeviceSandbox {
 	return &DeviceSandbox{
-		modem: m,
-		logs:  make([]SandboxLogEntry, 0, 100),
+		modem:       m,
+		logs:        make([]SandboxLogEntry, 0, 100),
+		landingLogs: make([]LandingLogEntry, 0, 30),
 	}
 }
 
@@ -304,6 +318,11 @@ func (s *DeviceSandbox) Start(req SandboxStartReq) (map[string]interface{}, erro
 	s.rewriteTTL5s = req.RewriteTTL5s
 	s.blockDoT853 = req.BlockDoT853
 	s.customLanding = req.CustomLanding
+	if req.BypassCaptiveProbe == nil {
+		s.bypassCaptiveProbe = true
+	} else {
+		s.bypassCaptiveProbe = *req.BypassCaptiveProbe
+	}
 	s.startedAt = now
 	s.expiresAt = now + int64(dur)
 	s.totalQueries = 0
@@ -311,6 +330,7 @@ func (s *DeviceSandbox) Start(req SandboxStartReq) (map[string]interface{}, erro
 	s.landingHits = 0
 	s.lastLandingURL = ""
 	s.logs = make([]SandboxLogEntry, 0, 100)
+	s.landingLogs = make([]LandingLogEntry, 0, 30)
 
 	go s.serveLoop(pc)
 
@@ -382,32 +402,35 @@ func (s *DeviceSandbox) statusLocked() map[string]interface{} {
 		}
 	}
 	logsCopy := append([]SandboxLogEntry(nil), s.logs...)
+	landingLogsCopy := append([]LandingLogEntry(nil), s.landingLogs...)
 	nftPkts := int64(0)
 	if s.active {
 		nftPkts = readSandboxNftPackets()
 	}
 	return map[string]interface{}{
-		"active":           s.active,
-		"target_ip":        s.targetIP,
-		"target_mac":       s.targetMAC,
-		"target_name":      s.targetName,
-		"mode":             s.mode,
-		"upstream_dns":     s.upstreamDNS,
-		"test_domain":      s.testDomain,
-		"enable_dnscheat":  s.enableDnsCheat,
-		"rewrite_ttl_5s":   s.rewriteTTL5s,
-		"block_dot_853":    s.blockDoT853,
-		"custom_landing":   s.customLanding,
-		"started_at":       s.startedAt,
-		"expires_at":       s.expiresAt,
-		"expires_in_sec":   rem,
-		"total_queries":    s.totalQueries,
-		"hijacked_queries": s.hijackedQueries,
-		"landing_hits":     s.landingHits,
-		"last_landing_url": s.lastLandingURL,
-		"landing":          LoadLandingMeta(),
-		"nft_hit_packets":  nftPkts,
-		"logs":             logsCopy,
+		"active":               s.active,
+		"target_ip":            s.targetIP,
+		"target_mac":           s.targetMAC,
+		"target_name":          s.targetName,
+		"mode":                 s.mode,
+		"upstream_dns":         s.upstreamDNS,
+		"test_domain":          s.testDomain,
+		"enable_dnscheat":      s.enableDnsCheat,
+		"rewrite_ttl_5s":       s.rewriteTTL5s,
+		"block_dot_853":        s.blockDoT853,
+		"custom_landing":       s.customLanding,
+		"bypass_captive_probe": s.bypassCaptiveProbe,
+		"started_at":           s.startedAt,
+		"expires_at":           s.expiresAt,
+		"expires_in_sec":       rem,
+		"total_queries":        s.totalQueries,
+		"hijacked_queries":     s.hijackedQueries,
+		"landing_hits":         s.landingHits,
+		"last_landing_url":     s.lastLandingURL,
+		"landing":              LoadLandingMeta(),
+		"landing_logs":         landingLogsCopy,
+		"nft_hit_packets":      nftPkts,
+		"logs":                 logsCopy,
 	}
 }
 
@@ -417,6 +440,15 @@ func (s *DeviceSandbox) recordLandingHit(u string) {
 	if s.active {
 		s.landingHits++
 		s.lastLandingURL = u
+	}
+}
+
+func (s *DeviceSandbox) recordLandingLog(e LandingLogEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.landingLogs = append([]LandingLogEntry{e}, s.landingLogs...)
+	if len(s.landingLogs) > 25 {
+		s.landingLogs = s.landingLogs[:25]
 	}
 }
 
@@ -440,18 +472,22 @@ func installSandboxNftRules(ipStr, mac, modemIP string, blockDoT, customLanding 
 		// ONLY redirects this single device's HTTP traffic that the modem ALREADY hijacked to modemIP:80
 		script.WriteString(fmt.Sprintf("add rule inet modem_probe prerouting_nat ip saddr %s ip daddr %s tcp dport 80 counter redirect to :%d comment \"%s\"\n", ipStr, modemIP, sandboxLandingPort, sandboxNftComment))
 	}
-	if blockDoT || customLanding {
-		script.WriteString("add chain inet modem_probe prerouting_filter { type filter hook prerouting priority -170; policy accept; }\n")
+	// Always create prerouting_filter so TCP-53 is forced back to our UDP-53 sandbox proxy
+	script.WriteString("add chain inet modem_probe prerouting_filter { type filter hook prerouting priority -170; policy accept; }\n")
+	script.WriteString(fmt.Sprintf("add rule inet modem_probe prerouting_filter ip saddr %s tcp dport 53 counter reject with tcp reset comment \"%s\"\n", ipStr, sandboxNftComment))
+	if mac != "" {
+		script.WriteString(fmt.Sprintf("add rule inet modem_probe prerouting_filter ether saddr %s tcp dport 53 counter reject with tcp reset comment \"%s\"\n", mac, sandboxNftComment))
 	}
 	if blockDoT {
-		script.WriteString(fmt.Sprintf("add rule inet modem_probe prerouting_filter ip saddr %s tcp dport 853 counter reject comment \"%s\"\n", ipStr, sandboxNftComment))
+		script.WriteString(fmt.Sprintf("add rule inet modem_probe prerouting_filter ip saddr %s tcp dport 853 counter reject with tcp reset comment \"%s\"\n", ipStr, sandboxNftComment))
 		if mac != "" {
-			script.WriteString(fmt.Sprintf("add rule inet modem_probe prerouting_filter ether saddr %s tcp dport 853 counter reject comment \"%s\"\n", mac, sandboxNftComment))
+			script.WriteString(fmt.Sprintf("add rule inet modem_probe prerouting_filter ether saddr %s tcp dport 853 counter reject with tcp reset comment \"%s\"\n", mac, sandboxNftComment))
 		}
 	}
 	if customLanding {
-		// Fast TCP RST on hijacked 443 so browsers don't hang waiting for modem HTTPS timeout (and HTTPS-First can offer HTTP fallback immediately)
+		// Fast TCP RST / ICMP reject on hijacked 443 (TCP + QUIC UDP) so browsers don't hang waiting for modem HTTPS timeout
 		script.WriteString(fmt.Sprintf("add rule inet modem_probe prerouting_filter ip saddr %s ip daddr %s tcp dport 443 counter reject with tcp reset comment \"%s\"\n", ipStr, modemIP, sandboxNftComment))
+		script.WriteString(fmt.Sprintf("add rule inet modem_probe prerouting_filter ip saddr %s ip daddr %s udp dport 443 counter reject comment \"%s\"\n", ipStr, modemIP, sandboxNftComment))
 	}
 
 	cmd := exec.Command("nft", "-f", "-")
@@ -554,21 +590,25 @@ func (s *DeviceSandbox) handleQuery(pc *net.UDPConn, clientAddr *net.UDPAddr, pk
 	upIP := s.upstreamDNS
 	testDom := s.testDomain
 	rewriteTTL := s.rewriteTTL5s
+	bypassProbe := s.bypassCaptiveProbe
 	modemIP := "192.168.1.1"
 	if s.modem != nil && s.modem.host != "" {
 		modemIP = s.modem.host
 	}
 	s.mu.Unlock()
 
+	isProbe := bypassProbe && isCaptivePortalProbeDomain(qname)
 	usePlainWAN := false
-	switch mode {
-	case "all":
-		usePlainWAN = true
-	case "split":
-		usePlainWAN = !isForeignHintDomain(qname)
-	case "single":
-		d := strings.ToLower(strings.TrimSuffix(qname, "."))
-		usePlainWAN = (d == testDom || strings.HasSuffix(d, "."+testDom))
+	if !isProbe {
+		switch mode {
+		case "all":
+			usePlainWAN = true
+		case "split":
+			usePlainWAN = !isForeignHintDomain(qname)
+		case "single":
+			d := strings.ToLower(strings.TrimSuffix(qname, "."))
+			usePlainWAN = (d == testDom || strings.HasSuffix(d, "."+testDom))
+		}
 	}
 
 	t0 := time.Now()
@@ -603,7 +643,11 @@ func (s *DeviceSandbox) handleQuery(pc *net.UDPConn, clientAddr *net.UDPAddr, pk
 		resp, err = forwardUDP(upAddr, cleanPkt, probeBypassMark, 2500*time.Millisecond)
 	} else {
 		upAddr = "127.0.0.1:53"
-		routeLbl = "本地默认DNS/代理"
+		if isProbe {
+			routeLbl = "放行系统联网检测"
+		} else {
+			routeLbl = "本地默认DNS/代理"
+		}
 		resp, err = forwardUDP(upAddr, pkt, 0, 2500*time.Millisecond)
 	}
 	rtt := time.Since(t0).Milliseconds()
@@ -764,6 +808,28 @@ func rewriteDNSAnswerTTL(resp []byte, newTTL uint32) []byte {
 		pos += 10 + rdlen
 	}
 	return out
+}
+
+func isCaptivePortalProbeDomain(qname string) bool {
+	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(qname), "."))
+	switch d {
+	case "connectivitycheck.vivo.com.cn",
+		"wifi.vivo.com.cn",
+		"connectivitycheck.gstatic.com",
+		"connectivitycheck.android.com",
+		"clients3.google.com",
+		"clients4.google.com",
+		"connect.rom.miui.com",
+		"connectivitycheck.platform.hicloud.com",
+		"connectivitycheck.cbg-app.huawei.com",
+		"conn1.oppomobile.com",
+		"conn2.oppomobile.com",
+		"captive.apple.com",
+		"www.msftconnecttest.com",
+		"www.msftncsi.com":
+		return true
+	}
+	return false
 }
 
 func buildEmptyNoErrorDNS(cleanQuery []byte) []byte {
