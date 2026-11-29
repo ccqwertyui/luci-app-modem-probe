@@ -195,7 +195,7 @@ func (m *ModemClient) GetAdminOverview() (map[string]interface{}, error) {
 		"echo '@@SAFIPK@@'; lxc-attach -P /opt/upt/framework -n saf -- ls /ipks/ 2>/dev/null || true",
 		"echo '@@PENV@@'; [ -d /opt/upt/framework/saf ] && echo has_saf=1 || echo has_saf=0; ([ -d /usr/java ] || [ -d /var/osgi ] || [ -f /opt/osgi.img ] || [ -d /usr/plugin ]) && echo has_osgi=1 || echo has_osgi=0; which gdbus >/dev/null 2>&1 && echo has_gdbus=1 || echo has_gdbus=0",
 		"echo '@@SAFPS@@'; ps 2>/dev/null | grep -iE 'b01odmv3|redictv3|ipredictd|opmaintain|ommonitor|xrobotv3|u01v3|gamespeed|inter_conn|elinkclt|extcc|cloudclient|cloudclocal|appmgr|dsmonitor|vpnclient|cmccdpi|andlink|cplugin|smartgateway|felix|jamvm|java|osgid' | grep -v grep | grep -v my_b01 || true",
-		"echo '@@SAFAUTO@@'; for s in appmgr cloudclt dsmonitor; do grep -q ':;' /opt/upt/apps/apps/etc/init.d/$s 2>/dev/null && echo \"$s=0\" || echo \"$s=1\"; done",
+		"echo '@@SAFAUTO@@'; " + buildSAFAutostartStatusShell(),
 		"echo '@@KDC@@'; " + kcoreReadDnsCheatShell + "; echo ''",
 		"echo '@@KUR@@'; cat /proc/urlRedir_enable 2>/dev/null || echo 0; echo '---'; cat /proc/urlRedir_url 2>/dev/null || true",
 		"echo '@@KBD@@'; cat /proc/net/bridgedata 2>/dev/null | sed -n 1,8p || true",
@@ -542,7 +542,7 @@ func (m *ModemClient) GetAdminOverview() (map[string]interface{}, error) {
 	} else if hasSaf {
 		fwType = "saf_lxc"
 		fwLabel = "电信天翼网关 SAF / LXC 容器框架"
-		fwAdvice = "支持完整两档控制：「临时停止」即刻清进程；「彻底禁用 SAF 自启」备份并置空容器内 appmgr/cloudclt/dsmonitor，防止 procd 每 5 秒拉起与重启复活，且可随时一键恢复。"
+		fwAdvice = "支持完整两档控制：「临时停止」即刻清进程并注销 procd 实例；「彻底禁用 SAF 自启」备份并置空容器内 appmgr/cloudclt/dsmonitor/vpnclient 及插件自启脚本，防止 procd 每 5 秒拉起与重启复活，且可随时一键恢复。"
 	} else if hasOsgi {
 		fwType = "osgi_java"
 		fwLabel = "移动/通用 OSGi / Java / CPlugin 框架"
@@ -600,20 +600,7 @@ func (m *ModemClient) GetAdminOverview() (map[string]interface{}, error) {
 	}
 
 	// Parse SAF persistent autostart state (inside SAF LXC container overlayfs)
-	safAutoMap := map[string]bool{}
-	for _, line := range nonEmptyLines(sec["SAFAUTO"]) {
-		if idx := strings.IndexByte(line, '='); idx > 0 {
-			k := strings.TrimSpace(line[:idx])
-			v := strings.TrimSpace(line[idx+1:])
-			safAutoMap[k] = (v == "1")
-		}
-	}
-	safAutostart := map[string]interface{}{
-		"appmgr_enabled":    safAutoMap["appmgr"],
-		"cloudclt_enabled":  safAutoMap["cloudclt"],
-		"dsmonitor_enabled": safAutoMap["dsmonitor"],
-		"persist_disabled":  !safAutoMap["appmgr"] && !safAutoMap["cloudclt"],
-	}
+	safAutostart := parseSAFAutostartStatus(sec["SAFAUTO"])
 
 	return map[string]interface{}{
 		"ok":             true,
@@ -1595,8 +1582,10 @@ func (m *ModemClient) KillRogueSAFPlugins(target string) (map[string]interface{}
 	if t != "" && reSafePluginTarget.MatchString(t) {
 		gdbusPrefix = fmt.Sprintf("which gdbus >/dev/null 2>&1 && timeout -t 2 gdbus call -y -d com.ctc.appframework1 -o /com/ctc/appframework1 -m com.ctc.appframework1.AppAgent.Stop %s >/dev/null 2>&1 || true; ", t)
 	}
+	procdPrefix := buildSAFProcdStopPrefix(t)
 	cmd := fmt.Sprintf(
-		"%sfor name in %s; do for p in $(ps | grep -i $name | grep -v grep | grep -v my_b01 | awk '{print $1}'); do kill -9 $p 2>/dev/null; done; done; echo CLEANED",
+		"%s%sfor name in %s; do for p in $(ps | grep -i $name | grep -v grep | grep -v my_b01 | awk '{print $1}'); do kill -9 $p 2>/dev/null; done; done; echo CLEANED",
+		procdPrefix,
 		gdbusPrefix,
 		strings.Join(names, " "),
 	)
@@ -1605,10 +1594,130 @@ func (m *ModemClient) KillRogueSAFPlugins(target string) (map[string]interface{}
 	return map[string]interface{}{"ok": err == nil, "target": t, "output": out}, err
 }
 
+const safSystemInitProtectedCase = "boot|cron|done|led|log|rpcd|sysfixtime|sysntpd|system|telnet|uhttpd|umount|network|firewall|dropbear|dnsmasq|odhcpd|dnsproxy|easymesh|ssdpd"
+
+func buildSAFProcdStopPrefix(target string) string {
+	var svcs []string
+	switch target {
+	case "gamespeederv3", "vpnclient":
+		svcs = []string{"vpnclient"}
+	case "cloudclient":
+		svcs = []string{"cloudclt"}
+	case "":
+		svcs = []string{"cloudclt", "dsmonitor", "vpnclient"}
+	default:
+		return ""
+	}
+	return fmt.Sprintf(
+		"if [ -d /opt/upt/framework/saf ]; then for s in %s; do if [ -s /opt/upt/apps/apps/etc/init.d/$s ]; then lxc-attach -P /opt/upt/framework -n saf -- /etc/init.d/$s stop >/dev/null 2>&1 || true; fi; done; fi; ",
+		strings.Join(svcs, " "),
+	)
+}
+
+func buildSAFAutostartStatusShell() string {
+	return "for s in appmgr cloudclt dsmonitor; do " +
+		"F=/opt/upt/apps/apps/etc/init.d/$s; R=/opt/upt/framework/saf/rootfs/etc/init.d/$s; " +
+		"if grep -q ':;' \"$F\" 2>/dev/null || ([ -f \"$F\" ] && [ ! -s \"$F\" ]); then echo \"$s=0\"; " +
+		"elif [ -e \"$F\" ] || [ -e \"$R\" ]; then echo \"$s=1\"; else echo \"$s=0\"; fi; " +
+		"done; " +
+		"for f in /opt/upt/apps/apps/etc/init.d/*; do " +
+		"[ -f \"$f\" ] || continue; b=${f##*/}; " +
+		"case \"$b\" in " + safSystemInitProtectedCase + "|appmgr|cloudclt|dsmonitor) continue ;; esac; " +
+		"[ -s \"$f\" ] || continue; grep -q ':;' \"$f\" 2>/dev/null && continue; " +
+		"if [ ! -e \"/opt/upt/framework/saf/rootfs/etc/init.d/$b\" ] || grep -qE 'respawn|procd_open_instance' \"$f\" 2>/dev/null; then echo \"$b=1\"; fi; " +
+		"done"
+}
+
+func parseSAFAutostartStatus(raw string) map[string]interface{} {
+	safAutoMap := map[string]bool{}
+	var extraActive []string
+	for _, line := range nonEmptyLines(raw) {
+		idx := strings.IndexByte(line, '=')
+		if idx <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(line[:idx])
+		v := strings.TrimSpace(line[idx+1:])
+		if k == "" || !reSafePluginTarget.MatchString(k) {
+			continue
+		}
+		enabled := v == "1"
+		safAutoMap[k] = enabled
+		if enabled && k != "appmgr" && k != "cloudclt" && k != "dsmonitor" && k != "vpnclient" {
+			extraActive = append(extraActive, k)
+		}
+	}
+	var active []string
+	for _, k := range []string{"appmgr", "cloudclt", "dsmonitor", "vpnclient"} {
+		if safAutoMap[k] {
+			active = append(active, k)
+		}
+	}
+	sort.Strings(extraActive)
+	active = append(active, extraActive...)
+	return map[string]interface{}{
+		"appmgr_enabled":    safAutoMap["appmgr"],
+		"cloudclt_enabled":  safAutoMap["cloudclt"],
+		"dsmonitor_enabled": safAutoMap["dsmonitor"],
+		"vpnclient_enabled": safAutoMap["vpnclient"],
+		"active_services":   active,
+		"persist_disabled":  len(active) == 0,
+	}
+}
+
+func buildSAFAutostartDisableShells() (string, string) {
+	cmd1 := "mkdir -p /opt/upt/apps/info/initd_backup; T=''; " +
+		"for s in appmgr cloudclt dsmonitor vpnclient; do " +
+		"if [ -e \"/opt/upt/apps/apps/etc/init.d/$s\" ] || [ -e \"/opt/upt/framework/saf/rootfs/etc/init.d/$s\" ]; then T=\"$T $s\"; fi; " +
+		"done; " +
+		"for f in /opt/upt/apps/apps/etc/init.d/*; do " +
+		"[ -f \"$f\" ] || continue; b=${f##*/}; " +
+		"case \"$b\" in " + safSystemInitProtectedCase + "|appmgr|cloudclt|dsmonitor|vpnclient) continue ;; esac; " +
+		"[ -s \"$f\" ] || continue; grep -q ':;' \"$f\" 2>/dev/null && continue; " +
+		"if [ ! -e \"/opt/upt/framework/saf/rootfs/etc/init.d/$b\" ] || grep -qE 'respawn|procd_open_instance' \"$f\" 2>/dev/null; then T=\"$T $b\"; fi; " +
+		"done; " +
+		"printf '%s\\n' \"$T\" > /tmp/.mp_saf_targets; " +
+		"for s in $T; do " +
+		"BKP=/opt/upt/apps/info/initd_backup/$s; ORIG=/opt/upt/framework/saf/rootfs/etc/init.d/$s; CUR=/opt/upt/apps/apps/etc/init.d/$s; " +
+		"if [ ! -s \"$BKP\" ]; then " +
+		"if [ -s \"$ORIG\" ]; then cp -a \"$ORIG\" \"$BKP\" 2>/dev/null || true; " +
+		"elif [ -s \"$CUR\" ] && ! grep -q ':;' \"$CUR\" 2>/dev/null; then cp -a \"$CUR\" \"$BKP\" 2>/dev/null || true; " +
+		"elif [ \"$s\" = \"vpnclient\" ] && [ -s /opt/upt/apps/apps/opt/apps/gamespeederv3/files/vpnclient.init ]; then cp -a /opt/upt/apps/apps/opt/apps/gamespeederv3/files/vpnclient.init \"$BKP\" 2>/dev/null || true; " +
+		"fi; fi; done; echo SAF_BKP_OK"
+
+	cmd2 := "T=$(cat /tmp/.mp_saf_targets 2>/dev/null); [ -z \"$T\" ] && T=\"appmgr cloudclt dsmonitor\"; rm -f /tmp/.mp_saf_targets; " +
+		"for s in $T; do " +
+		"lxc-attach -P /opt/upt/framework -n saf -- /etc/init.d/$s stop >/dev/null 2>&1 || true; " +
+		"lxc-attach -P /opt/upt/framework -n saf -- /etc/init.d/$s disable >/dev/null 2>&1 || true; " +
+		"printf '#!/bin/sh /etc/rc.common\\nUSE_PROCD=1\\nstart_service() { :; }\\n' | " +
+		"lxc-attach -P /opt/upt/framework -n saf -- sh -c \"cat > /etc/init.d/$s && chmod 755 /etc/init.d/$s && rm -f /etc/rc.d/S*$s\"; " +
+		"done; " +
+		"for n in appmgr cloudclient cloudclocal dsmonitor b01odmv3 redictv3 ipredictd opmaintainv3 ommonitord diagterm xrobotv3 u01v3 m01_client gamespeederv3 vpnclient vpndns inter_conndv3 elinkcltv3 extccv3; do " +
+		"for p in $(ps | grep -i $n | grep -v grep | grep -v my_b01 | awk '{print $1}'); do kill -9 $p 2>/dev/null; done; done; " +
+		"sync; echo SAF_DISABLED_OK"
+	return cmd1, cmd2
+}
+
+func buildSAFAutostartRestoreShell() string {
+	return "T=\"appmgr cloudclt dsmonitor\"; " +
+		"if [ -e /opt/upt/apps/apps/etc/init.d/vpnclient ] || [ -s /opt/upt/apps/info/initd_backup/vpnclient ] || [ -s /opt/upt/apps/apps/opt/apps/gamespeederv3/files/vpnclient.init ]; then T=\"$T vpnclient\"; fi; " +
+		"for f in /opt/upt/apps/info/initd_backup/*; do " +
+		"[ -s \"$f\" ] || continue; b=${f##*/}; " +
+		"case \"$b\" in " + safSystemInitProtectedCase + "|appmgr|cloudclt|dsmonitor|vpnclient) continue ;; esac; " +
+		"T=\"$T $b\"; done; " +
+		"for s in $T; do " +
+		"SRC=/opt/upt/apps/info/initd_backup/$s; [ ! -s \"$SRC\" ] && SRC=/opt/upt/framework/saf/rootfs/etc/init.d/$s; " +
+		"[ ! -s \"$SRC\" ] && [ \"$s\" = \"vpnclient\" ] && SRC=/opt/upt/apps/apps/opt/apps/gamespeederv3/files/vpnclient.init; " +
+		"if [ -s \"$SRC\" ]; then " +
+		"cat \"$SRC\" | lxc-attach -P /opt/upt/framework -n saf -- sh -c \"cat > /etc/init.d/$s && chmod 755 /etc/init.d/$s\"; " +
+		"lxc-attach -P /opt/upt/framework -n saf -- /etc/init.d/$s enable >/dev/null 2>&1 || true; " +
+		"lxc-attach -P /opt/upt/framework -n saf -- /etc/init.d/$s start >/dev/null 2>&1 || true; " +
+		"fi; done; sync; echo SAF_RESTORED_OK"
+}
+
 // SetSAFAutostart persistently disables or restores SAF plugin launcher services
-// (appmgr, cloudclt, dsmonitor) inside the SAF LXC container overlayfs.
-// Original vendor init scripts are backed up in /opt/upt/apps/info/initd_backup
-// and always remain intact on the read-only squashfs lowerdir (/opt/upt/framework/saf/rootfs/etc/init.d).
+// (appmgr, cloudclt, dsmonitor, vpnclient and any plugin-added respawn services) inside the SAF LXC container overlayfs.
+// Original vendor init scripts are backed up in /opt/upt/apps/info/initd_backup.
 func (m *ModemClient) SetSAFAutostart(enable bool) (map[string]interface{}, error) {
 	chkOut, chkErr := m.execTelnet("[ -d /opt/upt/framework/saf ] && echo HAS_SAF || echo NO_SAF", 6*time.Second)
 	if chkErr == nil && strings.Contains(chkOut, "NO_SAF") {
@@ -1619,37 +1728,17 @@ func (m *ModemClient) SetSAFAutostart(enable bool) (map[string]interface{}, erro
 		}, errors.New("当前光猫不含电信 SAF/LXC 容器（可能为移动 OSGi/Java 或通用固件），请使用「一键封堵 TR069」+ 删除管理 WAN + 纯桥接断网隔离")
 	}
 	if !enable {
-		cmd1 := "mkdir -p /opt/upt/apps/info/initd_backup; " +
-			"for s in appmgr cloudclt dsmonitor; do " +
-			"BKP=/opt/upt/apps/info/initd_backup/$s; ORIG=/opt/upt/framework/saf/rootfs/etc/init.d/$s; " +
-			"[ ! -f \"$BKP\" ] && [ -f \"$ORIG\" ] && cp -a \"$ORIG\" \"$BKP\" 2>/dev/null || true; " +
-			"lxc-attach -P /opt/upt/framework -n saf -- /etc/init.d/$s stop >/dev/null 2>&1 || true; " +
-			"lxc-attach -P /opt/upt/framework -n saf -- /etc/init.d/$s disable >/dev/null 2>&1 || true; " +
-			"done; echo SAF_BKP_OK"
-		cmd2 := "for s in appmgr cloudclt dsmonitor; do " +
-			"printf '#!/bin/sh /etc/rc.common\\nUSE_PROCD=1\\nstart_service() { :; }\\n' | " +
-			"lxc-attach -P /opt/upt/framework -n saf -- sh -c \"cat > /etc/init.d/$s && chmod 755 /etc/init.d/$s && rm -f /etc/rc.d/S*$s\"; " +
-			"done; " +
-			"for n in appmgr cloudclient cloudclocal dsmonitor b01odmv3 redictv3 ipredictd opmaintainv3 ommonitord diagterm xrobotv3 u01v3 m01_client gamespeederv3 vpnclient vpndns inter_conndv3 elinkcltv3 extccv3; do " +
-			"for p in $(ps | grep -i $n | grep -v grep | grep -v my_b01 | awk '{print $1}'); do kill -9 $p 2>/dev/null; done; done; " +
-			"sync; echo SAF_DISABLED_OK"
+		cmd1, cmd2 := buildSAFAutostartDisableShells()
 		out1, err1 := m.execTelnet(cmd1, 15*time.Second)
 		if err1 != nil {
 			return map[string]interface{}{"ok": false, "enabled": false, "output": out1}, err1
 		}
-		out2, err2 := m.execTelnet(cmd2, 15*time.Second)
+		out2, err2 := m.execTelnet(cmd2, 18*time.Second)
 		m.PollMetrics()
 		return map[string]interface{}{"ok": err2 == nil, "enabled": false, "output": out1 + "\n" + out2}, err2
 	}
 
-	cmd := "for s in appmgr cloudclt dsmonitor; do " +
-		"SRC=/opt/upt/apps/info/initd_backup/$s; " +
-		"[ ! -f \"$SRC\" ] && SRC=/opt/upt/framework/saf/rootfs/etc/init.d/$s; " +
-		"if [ -f \"$SRC\" ]; then " +
-		"cat \"$SRC\" | lxc-attach -P /opt/upt/framework -n saf -- sh -c \"cat > /etc/init.d/$s && chmod 755 /etc/init.d/$s\"; " +
-		"lxc-attach -P /opt/upt/framework -n saf -- /etc/init.d/$s enable >/dev/null 2>&1 || true; " +
-		"lxc-attach -P /opt/upt/framework -n saf -- /etc/init.d/$s start >/dev/null 2>&1 || true; " +
-		"fi; done; sync; echo SAF_RESTORED_OK"
+	cmd := buildSAFAutostartRestoreShell()
 	out, err := m.execTelnet(cmd, 18*time.Second)
 	m.PollMetrics()
 	return map[string]interface{}{"ok": err == nil, "enabled": true, "output": out}, err

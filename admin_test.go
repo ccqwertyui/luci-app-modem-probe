@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -99,5 +100,77 @@ func TestBuildPersistTelnetCmds_LegacyAndNoPass(t *testing.T) {
 	}
 	if len(applied) != 6 {
 		t.Fatalf("expected 6 applied fields, got %v", applied)
+	}
+}
+
+func TestParseSAFAutostartStatus(t *testing.T) {
+	// vpnclient still active while core 3 are disabled -> persist_disabled must be false
+	s1 := parseSAFAutostartStatus("appmgr=0\ncloudclt=0\ndsmonitor=0\nvpnclient=1\n")
+	if disabled, _ := s1["persist_disabled"].(bool); disabled {
+		t.Fatalf("expected persist_disabled=false when vpnclient=1: %#v", s1)
+	}
+	if vp, _ := s1["vpnclient_enabled"].(bool); !vp {
+		t.Fatalf("expected vpnclient_enabled=true: %#v", s1)
+	}
+	act, _ := s1["active_services"].([]string)
+	if len(act) != 1 || act[0] != "vpnclient" {
+		t.Fatalf("expected active_services=[vpnclient], got %v", act)
+	}
+
+	// dynamic extra service active -> persist_disabled must also be false
+	s2 := parseSAFAutostartStatus("appmgr=0\ncloudclt=0\ndsmonitor=0\ncustom_monitor=1\n")
+	if disabled, _ := s2["persist_disabled"].(bool); disabled {
+		t.Fatalf("expected persist_disabled=false when custom_monitor=1: %#v", s2)
+	}
+
+	// all disabled -> persist_disabled must be true
+	s3 := parseSAFAutostartStatus("appmgr=0\ncloudclt=0\ndsmonitor=0\n")
+	if disabled, _ := s3["persist_disabled"].(bool); !disabled {
+		t.Fatalf("expected persist_disabled=true when nothing is active: %#v", s3)
+	}
+}
+
+func TestSAFAutostartShellScriptsSyntaxAndCoverage(t *testing.T) {
+	statusSh := buildSAFAutostartStatusShell()
+	dis1, dis2 := buildSAFAutostartDisableShells()
+	restSh := buildSAFAutostartRestoreShell()
+	stopPrefix := buildSAFProcdStopPrefix("gamespeederv3")
+	stopAllPrefix := buildSAFProcdStopPrefix("")
+
+	scripts := map[string]string{
+		"status":        statusSh,
+		"disable_cmd1":  dis1,
+		"disable_cmd2":  dis2,
+		"restore":       restSh,
+		"stop_gamespd":  stopPrefix,
+		"stop_all":      stopAllPrefix,
+	}
+	for name, sh := range scripts {
+		if len(sh) >= 1600 {
+			t.Errorf("%s script unexpectedly long (%d bytes), risk of tty truncation", name, len(sh))
+		}
+		if _, err := exec.LookPath("sh"); err == nil {
+			out, err := exec.Command("sh", "-n", "-c", sh).CombinedOutput()
+			if err != nil {
+				t.Fatalf("%s failed POSIX sh -n syntax check: %v\noutput: %s", name, err, string(out))
+			}
+		}
+	}
+
+	for _, must := range []string{"vpnclient", "gamespeederv3/files/vpnclient.init", "initd_backup", safSystemInitProtectedCase} {
+		if !strings.Contains(dis1, must) {
+			t.Fatalf("disable_cmd1 missing %q", must)
+		}
+	}
+	for _, must := range []string{"/etc/rc.d/S*$s", "vpnclient"} {
+		if !strings.Contains(dis2, must) {
+			t.Fatalf("disable_cmd2 missing %q", must)
+		}
+	}
+	if !strings.Contains(restSh, "gamespeederv3/files/vpnclient.init") {
+		t.Fatalf("restore script missing vpnclient.init fallback")
+	}
+	if !strings.Contains(stopPrefix, "for s in vpnclient") || !strings.Contains(stopPrefix, "/etc/init.d/$s stop") {
+		t.Fatalf("stop prefix for gamespeederv3 unexpected: %s", stopPrefix)
 	}
 }

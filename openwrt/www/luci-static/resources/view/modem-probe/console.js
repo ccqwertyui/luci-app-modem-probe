@@ -488,6 +488,7 @@ return view.extend({
 		var penv = adm.plugin_env || {};
 		var canPersistSaf = (penv.can_persist_saf !== undefined) ? !!penv.can_persist_saf : true;
 		var safPersistDisabled = canPersistSaf && !!safAuto.persist_disabled;
+		var activeSafSvcs = Array.isArray(safAuto.active_services) ? safAuto.active_services : [];
 		var dynCount = safs.filter(function (p) { return !!p.dynamic; }).length;
 		var safCard = E('div', { 'class': 'mp-card' }, [
 			E('div', { 'class': 'mp-row', style: 'justify-content:space-between;' }, [
@@ -496,7 +497,7 @@ return view.extend({
 					penv.framework_label ? badge(penv.framework_label, penv.framework === 'osgi_java' ? 'warn' : 'info') : '',
 					anySafRunning ? badge('检测到运行中插件', 'bad') : badge('运行进程已全停', 'ok'),
 					canPersistSaf
-						? (safPersistDisabled ? badge('容器自启已持久禁用 (防 procd/重启复活)', 'ok') : badge('容器自启开启中 (appmgr/cloudclt)', 'warn'))
+						? (safPersistDisabled ? badge('容器自启已持久禁用 (防 procd/重启复活)', 'ok') : badge('容器自启开启中 (' + (activeSafSvcs.length ? activeSafSvcs.join('/') : 'appmgr/cloudclt/vpnclient') + ')', 'warn'))
 						: badge('非电信 SAF 框架 (建议走 TR069 + 桥接断网隔离)', 'warn')
 				]),
 				E('div', { 'class': 'mp-row', style: 'margin:0;' }, [
@@ -504,7 +505,7 @@ return view.extend({
 						'class': 'cbi-button cbi-button-action',
 						'click': ui.createHandlerFn(this, function () {
 							return callApi('admin_saf_kill').then(function (r) {
-								ui.addNotification(null, E('p', r.ok ? '已临时结束全部运行中的运营商插件进程。' : ('执行失败: ' + (r.error || ''))), r.ok ? 'info' : 'danger');
+								ui.addNotification(null, E('p', r.ok ? '已临时停止运行中的运营商插件进程并注销 procd 实例。' : ('执行失败: ' + (r.error || ''))), r.ok ? 'info' : 'danger');
 								return self.refreshAdmin();
 							});
 						})
@@ -514,12 +515,12 @@ return view.extend({
 						'click': ui.createHandlerFn(this, function () {
 							var nextEnable = safPersistDisabled;
 							var msg = nextEnable
-								? '确认恢复原厂 SAF 自启（appmgr / cloudclt / dsmonitor）？恢复后光猫将允许运营商插件按原厂策略启动。'
-								: '确认持久禁用 SAF 容器内 appmgr / cloudclt / dsmonitor 自启并清理运行进程？原厂脚本会先备份在 /opt/upt/apps/info/initd_backup，可随时一键恢复。';
+								? '确认恢复原厂 SAF 自启（appmgr / cloudclt / dsmonitor / vpnclient 及备份插件脚本）？恢复后光猫将允许运营商插件按原厂策略启动。'
+								: '确认持久禁用 SAF 容器内 appmgr / cloudclt / dsmonitor / vpnclient 及插件自启脚本并清理运行进程？原脚本会先备份在 /opt/upt/apps/info/initd_backup，可随时一键恢复。';
 							if (!window.confirm(msg)) return;
 							return callApi('admin_saf_autostart', { enable: nextEnable }).then(function (r) {
 								ui.addNotification(null, E('p', r && r.ok
-									? (nextEnable ? '已从备份恢复原厂 SAF 自启服务。' : '已持久禁用 SAF 自启（appmgr/cloudclt/dsmonitor）并清理残留进程，重启不复活。')
+									? (nextEnable ? '已从备份恢复原厂 SAF 自启服务。' : '已持久禁用 SAF 自启（含 vpnclient 与插件自启脚本）并清理残留进程，重启不复活。')
 									: ('操作失败: ' + ((r && r.error) || '未知错误'))), (r && r.ok) ? 'info' : 'danger');
 								return self.refreshAdmin();
 							});
@@ -534,7 +535,7 @@ return view.extend({
 					}, '前往【一键封堵 TR069】')
 				])
 			]),
-			E('div', { 'class': 'mp-note' }, penv.advice || '两档管控说明：「临时停止运行进程」仅当场 kill 进程；「彻底禁用 SAF 自启」会备份并置空 SAF 容器内 appmgr / cloudclt / dsmonitor 启动项，防止容器 procd 每 5 秒保活拉起及重启复活，且原厂 squashfs 镜像完好、可随时一键恢复。'),
+			E('div', { 'class': 'mp-note' }, penv.advice || '两档管控说明：「临时停止运行进程」当场注销服务实例并结束进程；「彻底禁用 SAF 自启」会备份并置空 SAF 容器内 appmgr / cloudclt / dsmonitor / vpnclient 等插件自启项，防止容器 procd 每 5 秒保活拉起及重启复活，且可随时一键恢复。'),
 			E('table', { 'class': 'mp-table' }, [
 				E('thead', {}, E('tr', {}, [
 					E('th', {}, '插件名称'),
