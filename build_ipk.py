@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "dist"
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 APK_VERSION = f"{VERSION}-r1"
 PKG_NAME = "luci-app-modem-probe"
 NOW = int(time.time())

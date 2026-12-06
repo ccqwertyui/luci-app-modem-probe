@@ -71,6 +71,11 @@ type UrlRedirStartReq struct {
 	DurationSec int    `json:"duration_sec"`
 }
 
+type SafeCatStartReq struct {
+	IPs         []string `json:"ips"`
+	DurationSec int      `json:"duration_sec"`
+}
+
 type KernelLab struct {
 	mu    sync.Mutex
 	modem *ModemClient
@@ -103,6 +108,16 @@ type KernelLab struct {
 	ufRedirectURL string
 	ufStartedAt   int64
 	ufExpiresAt   int64
+
+	// 4. SafeCat ipset (safecat / safecatv6 -> iptables safeCat_filter DROP)
+	scActive    bool
+	scIPs       []string
+	scV4        []string
+	scV6        []string
+	scStartedAt int64
+	scExpiresAt int64
+	scDropPkts  int64
+	scDropBytes int64
 }
 
 func NewKernelLab(m *ModemClient) *KernelLab {
@@ -553,6 +568,175 @@ func (l *KernelLab) StopUrlRedir() map[string]interface{} {
 	return map[string]interface{}{"ok": true, "lab": st}
 }
 
+// ======================== 4. SafeCat ipset Lab ========================
+
+func sameIPv4Slash24(a, b net.IP) bool {
+	a4, b4 := a.To4(), b.To4()
+	if a4 == nil || b4 == nil {
+		return false
+	}
+	return a4[0] == b4[0] && a4[1] == b4[1] && a4[2] == b4[2]
+}
+
+func validateSafeCatIPs(ips []string, modemHost, routerLocalIP string) ([]string, []string, []string, error) {
+	if len(ips) == 0 {
+		return nil, nil, nil, errors.New("请至少填入 1 个测试 IPv4/IPv6 地址")
+	}
+	modemIP := net.ParseIP(strings.TrimSpace(modemHost))
+	routerIP := net.ParseIP(strings.TrimSpace(routerLocalIP))
+	seen := map[string]bool{}
+	var v4, v6, all []string
+	for _, raw := range ips {
+		tok := strings.TrimSpace(raw)
+		if tok == "" {
+			continue
+		}
+		ip := net.ParseIP(tok)
+		if ip == nil {
+			return nil, nil, nil, fmt.Errorf("无效的 IP 地址: %q", tok)
+		}
+		if ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
+			return nil, nil, nil, fmt.Errorf("安全限制：禁止封禁回环/未指定/组播地址 (%s)", ip.String())
+		}
+		if modemIP != nil && ip.Equal(modemIP) {
+			return nil, nil, nil, fmt.Errorf("安全限制：禁止封禁光猫管理 IP (%s)", ip.String())
+		}
+		if routerIP != nil && ip.Equal(routerIP) {
+			return nil, nil, nil, fmt.Errorf("安全限制：禁止封禁软路由回连 IP (%s)", ip.String())
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			if modemIP != nil && sameIPv4Slash24(ip4, modemIP) {
+				return nil, nil, nil, fmt.Errorf("安全限制：禁止封禁光猫管理网段 /24 (%s)", ip4.String())
+			}
+			norm := ip4.String()
+			if !seen[norm] {
+				seen[norm] = true
+				v4 = append(v4, norm)
+				all = append(all, norm)
+			}
+		} else {
+			norm := ip.String()
+			if !seen[norm] {
+				seen[norm] = true
+				v6 = append(v6, norm)
+				all = append(all, norm)
+			}
+		}
+		if len(all) > 20 {
+			return nil, nil, nil, errors.New("单次实验最多允许 20 个测试 IP")
+		}
+	}
+	if len(all) == 0 {
+		return nil, nil, nil, errors.New("未识别到有效的测试 IP")
+	}
+	return v4, v6, all, nil
+}
+
+func (l *KernelLab) StartSafeCat(req SafeCatStartReq) (map[string]interface{}, error) {
+	if l.modem == nil {
+		return nil, errors.New("modem not initialized")
+	}
+	routerLocalIP := detectRouteLocalIP(l.modem.host)
+	v4, v6, all, err := validateSafeCatIPs(req.IPs, l.modem.host, routerLocalIP)
+	if err != nil {
+		return nil, err
+	}
+	dur := clampLabDur(req.DurationSec)
+
+	l.mu.Lock()
+	wasActive := l.scActive
+	l.mu.Unlock()
+	if wasActive {
+		_ = l.StopSafeCat()
+	}
+
+	probeOut, err := l.modem.execTelnet("ipset list safecat >/dev/null 2>&1 && echo HAS_SCAT || echo NO_SCAT", 8*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.Contains(probeOut, "HAS_SCAT") {
+		return nil, errors.New("当前光猫未找到 safecat ipset 集合（可能不是支持安全猫链的固件）")
+	}
+
+	var cmds []string
+	for _, ip := range v4 {
+		cmds = append(cmds, "ipset add safecat "+ip+" -exist")
+	}
+	for _, ip := range v6 {
+		cmds = append(cmds, "ipset add safecatv6 "+ip+" -exist")
+	}
+	cmds = append(cmds, "iptables -L safeCat_filter -n -v 2>/dev/null || true")
+	if _, err := l.modem.execTelnet(strings.Join(cmds, "; "), 10*time.Second); err != nil {
+		return nil, err
+	}
+
+	now := time.Now().Unix()
+	l.mu.Lock()
+	l.scActive = true
+	l.scIPs = all
+	l.scV4 = v4
+	l.scV6 = v6
+	l.scStartedAt = now
+	l.scExpiresAt = now + int64(dur)
+	l.scDropPkts = 0
+	l.scDropBytes = 0
+	l.mu.Unlock()
+
+	l.RefreshSafeCatStat()
+	l.mu.Lock()
+	st := l.statusLocked()
+	l.mu.Unlock()
+	return map[string]interface{}{"ok": true, "lab": st}, nil
+}
+
+func (l *KernelLab) StopSafeCat() map[string]interface{} {
+	l.mu.Lock()
+	v4 := append([]string(nil), l.scV4...)
+	v6 := append([]string(nil), l.scV6...)
+	l.mu.Unlock()
+
+	if l.modem != nil && (len(v4) > 0 || len(v6) > 0) {
+		var cmds []string
+		for _, ip := range v4 {
+			cmds = append(cmds, "ipset del safecat "+ip+" 2>/dev/null || true")
+		}
+		for _, ip := range v6 {
+			cmds = append(cmds, "ipset del safecatv6 "+ip+" 2>/dev/null || true")
+		}
+		_, _ = l.modem.execTelnet(strings.Join(cmds, "; "), 8*time.Second)
+	}
+
+	l.mu.Lock()
+	l.scActive = false
+	l.scIPs = nil
+	l.scV4 = nil
+	l.scV6 = nil
+	l.scExpiresAt = 0
+	st := l.statusLocked()
+	l.mu.Unlock()
+	return map[string]interface{}{"ok": true, "lab": st}
+}
+
+func (l *KernelLab) RefreshSafeCatStat() {
+	l.mu.Lock()
+	active := l.scActive
+	l.mu.Unlock()
+	if !active || l.modem == nil {
+		return
+	}
+	out, err := l.modem.execTelnet("iptables -L safeCat_filter -n -v 2>/dev/null || true", 8*time.Second)
+	if err != nil {
+		return
+	}
+	_, _, pkts, byt := parseAuditIptablesWanDrops("Chain safeCat_filter (1 references)\n" + out)
+	l.mu.Lock()
+	if l.scActive {
+		l.scDropPkts = pkts
+		l.scDropBytes = byt
+	}
+	l.mu.Unlock()
+}
+
 // ======================== Watchdog, Status & Cleanup ========================
 
 func (l *KernelLab) Expire() {
@@ -561,6 +745,7 @@ func (l *KernelLab) Expire() {
 	expH := l.hredirActive && l.hredirExpiresAt > 0 && now >= l.hredirExpiresAt
 	expP := l.polActive && l.polExpiresAt > 0 && now >= l.polExpiresAt
 	expU := l.ufActive && l.ufExpiresAt > 0 && now >= l.ufExpiresAt
+	expSC := l.scActive && l.scExpiresAt > 0 && now >= l.scExpiresAt
 	l.mu.Unlock()
 
 	if expH {
@@ -572,18 +757,23 @@ func (l *KernelLab) Expire() {
 	if expU {
 		l.StopUrlRedir()
 	}
+	if expSC {
+		l.StopSafeCat()
+	}
 }
 
 func (l *KernelLab) StopAll() {
 	l.StopHRedir()
 	l.StopPktPolicy()
 	l.StopUrlRedir()
+	l.StopSafeCat()
 }
 
 func (l *KernelLab) Status(pollStats bool) map[string]interface{} {
 	if pollStats {
 		l.RefreshHRedirStat()
 		l.RefreshPktPolicyStat()
+		l.RefreshSafeCatStat()
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -636,6 +826,14 @@ func (l *KernelLab) statusLocked() map[string]interface{} {
 			"redirect_url":   l.ufRedirectURL,
 			"started_at":     l.ufStartedAt,
 			"expires_in_sec": rem(l.ufActive, l.ufExpiresAt),
+		},
+		"safecat": map[string]interface{}{
+			"active":         l.scActive,
+			"ips":            append([]string(nil), l.scIPs...),
+			"started_at":     l.scStartedAt,
+			"expires_in_sec": rem(l.scActive, l.scExpiresAt),
+			"drop_pkts":      l.scDropPkts,
+			"drop_bytes":     l.scDropBytes,
 		},
 		"app_catalog":         PopularAppCatalog,
 		"app_catalog_total":   GetFullAppCatalogMeta()["total"],

@@ -101,6 +101,10 @@ return view.extend({
 	hrBusy: false,
 	polBusy: false,
 	ufBusy: false,
+	scBusy: false,
+	auditBusy: false,
+	isoBusy: false,
+	expBusy: false,
 	cfgBusy: false,
 	searchQuery: '',
 	onlyRisk: false,
@@ -110,6 +114,9 @@ return view.extend({
 	lastAdmin: null,
 	lastConfig: null,
 	lastCaps: null,
+	lastAudit: null,
+	lastHwProfile: null,
+	lastExport: null,
 	lastEvents: [],
 	lastDnsCheck: null,
 	lastEbtVerify: null,
@@ -144,7 +151,16 @@ return view.extend({
 		pol_direct: '',
 		pol_dur: 180,
 		uf_url: '',
-		uf_dur: 180
+		uf_dur: 180,
+		sc_ips: '1.1.1.1',
+		sc_dur: 180
+	},
+	expCfg: {
+		format: 'opengfw',
+		opengfw_action: 'allow',
+		start_id: 9001,
+		include_probe_block: true,
+		categories: {}
 	},
 	sbCfg: {
 		target_ip: '',
@@ -248,7 +264,7 @@ return view.extend({
 	},
 
 	isFormTab: function () {
-		return this.activeTab === 'wan' || this.activeTab === 'reg' || this.activeTab === 'lansec' || this.activeTab === 'term' || this.activeTab === 'settings';
+		return this.activeTab === 'wan' || this.activeTab === 'reg' || this.activeTab === 'lansec' || this.activeTab === 'audit' || this.activeTab === 'term' || this.activeTab === 'settings';
 	},
 
 	refreshStatusOnly: function (forceRefresh) {
@@ -327,6 +343,9 @@ return view.extend({
 		var ufBadge = (lab.urlredir && lab.urlredir.active)
 			? badge('urlRedir=1 (' + fmtDur(lab.urlredir.expires_in_sec || 0) + ')', 'bad')
 			: '';
+		var scBadge = (lab.safecat && lab.safecat.active)
+			? badge('安全猫封禁: ' + ((lab.safecat.ips || []).length) + '个IP (' + fmtDur(lab.safecat.expires_in_sec || 0) + ')', 'bad')
+			: '';
 
 		var caps = st.caps || this.lastCaps || {};
 		var hostDisp = st.modem_host || cfg.modem_host || '192.168.1.1';
@@ -335,7 +354,7 @@ return view.extend({
 		var topBar = E('div', { 'class': 'mp-bar' }, [
 			E('div', { style: 'display:flex;flex-wrap:wrap;align-items:center;gap:6px;' }, [
 				E('strong', { style: 'margin-right:4px;' }, modelDisp + ' (' + hostDisp + ')'),
-				connBadge, ponBadge, probeBadge, rogueBadge, cheatBadge, sbBadge, hrBadge, polBadge, ufBadge
+				connBadge, ponBadge, probeBadge, rogueBadge, cheatBadge, sbBadge, hrBadge, polBadge, ufBadge, scBadge
 			]),
 			E('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;' }, [
 				!m.online ? E('button', {
@@ -1730,6 +1749,354 @@ return view.extend({
 		return E('div', {}, [ctlCard, subBar, content]);
 	},
 
+	// ======================== TAB 5b: HOST AUDIT, EXPORT & HW PROFILE ========================
+	renderTabAudit: function () {
+		var self = this;
+		var aud = this.lastAudit || {};
+		var msec = aud.msec_probe || {};
+		var iso = aud.isolation || {};
+		var listeners = aud.listeners || [];
+		var daemons = aud.daemons || [];
+		var outbound = aud.outbound || [];
+		var natRules = aud.leftover_nat || [];
+		var advice = aud.advice || [];
+
+		var hw = this.lastHwProfile || {};
+		var mtdParts = hw.mtd_parts || [];
+		var i2cDevs = hw.i2c_devices || [];
+
+		var catMeta = this.fullAppCatalog || {};
+		var cats = catMeta.categories || [];
+		var ec = this.expCfg;
+		var exp = this.lastExport || {};
+
+		var refreshAudit = function () {
+			if (self.auditBusy) return;
+			self.auditBusy = true;
+			self.rerenderTabBody();
+			callApi('audit_host').then(function (r) {
+				self.auditBusy = false;
+				if (r) self.lastAudit = r;
+				if (r && !r.ok && r.error) {
+					ui.addNotification(null, E('p', '宿主机安全体检失败: ' + r.error), 'danger');
+				}
+				self.rerenderTabBody();
+			}, function (err) {
+				self.auditBusy = false;
+				ui.addNotification(null, E('p', '宿主机安全体检异常: ' + String(err)), 'danger');
+				self.rerenderTabBody();
+			});
+		};
+
+		var sevTone = function (s) {
+			if (s === 'high') return 'bad';
+			if (s === 'warn') return 'warn';
+			if (s === 'ok') return 'ok';
+			return 'info';
+		};
+
+		// ---- Card 1: Host Security Audit & Hidden msec_probe + Router Egress Guard ----
+		var auditCard = E('div', { 'class': 'mp-card' }, [
+			E('div', { 'class': 'mp-row', style: 'justify-content:space-between;' }, [
+				E('h4', { style: 'margin:0;' }, '宿主机安全体检 & 隐藏探针（安全猫）监测'),
+				E('div', { 'class': 'mp-row', style: 'margin:0;' }, [
+					aud.ok ? badge('WAN模式: ' + (aud.wan_mode || 'unknown') + ' · INPUT默认: ' + (aud.input_policy || '-'), aud.wan_mode === 'bridge' ? 'info' : 'warn') : badge('尚未拉取体检数据', 'mute'),
+					E('button', {
+						'class': 'cbi-button cbi-button-action',
+						'disabled': self.auditBusy ? 'disabled' : null,
+						'click': refreshAudit
+					}, self.auditBusy ? '体检中...' : '立即只读体检')
+				])
+			]),
+			E('div', { 'class': 'mp-note' }, '只读检测光猫宿主机残留服务、端口暴露面与独立于 SAF 的第二套固件探针（/kmodule/msec_probe / 安全猫），不修改光猫闪存。'),
+
+			aud.ok ? E('div', {}, [
+				E('table', { 'class': 'mp-table', style: 'margin-bottom:10px;' }, [
+					E('tbody', {}, [
+						E('tr', {}, [
+							E('th', { style: 'width:170px;' }, '安全猫探针 (msec_probe)'),
+							E('td', {}, [
+								msec.running
+									? badge('运行中 (高危)', 'bad')
+									: (msec.deployed ? badge('已部署但未运行', 'warn') : (msec.firmware_present ? badge('固件预置 / 未部署休眠', 'ok') : badge('未检出该组件', 'mute'))),
+								msec.feedback_enable ? badge('feedback_enable=true', 'warn') : ''
+							]),
+							E('th', { style: 'width:160px;' }, '内核 safecat ipset'),
+							E('td', { 'class': 'mp-mono' }, 'IPv4: ' + (msec.safecat_v4_count || 0) + ' 条 · IPv6: ' + (msec.safecat_v6_count || 0) + ' 条 · 拦截包: ' + (msec.safecat_drop_pkts || 0))
+						]),
+						E('tr', {}, [
+							E('th', {}, '配置上报端点'),
+							E('td', { 'class': 'mp-mono' }, (msec.endpoints && msec.endpoints.length) ? msec.endpoints.join(' | ') : '-'),
+							E('th', {}, '纯内存应急处置'),
+							E('td', {}, [
+								E('button', {
+									'class': 'cbi-button cbi-button-reset',
+									style: 'padding:3px 10px;font-size:12px;',
+									'disabled': self.auditBusy ? 'disabled' : null,
+									'click': function () {
+										self.auditBusy = true;
+										self.rerenderTabBody();
+										callApi('audit_msec_stop').then(function (r) {
+											self.auditBusy = false;
+											if (r) self.lastAudit = r;
+											ui.addNotification(null, E('p', r && r.ok ? '已向光猫下发 killall msecprobe 并清空 safecat / safecatv6 集合。' : ('执行失败: ' + ((r && r.error) || ''))), (r && r.ok) ? 'info' : 'danger');
+											self.rerenderTabBody();
+										});
+									}
+								}, '紧急停用 msecprobe 并清空集合')
+							])
+						]),
+						E('tr', {}, [
+							E('th', {}, '软路由侧出网隔离 (nft)'),
+							E('td', {}, [
+								iso.active
+									? badge('已启用 (丢弃 ' + (iso.drop_pkts || 0) + ' 包)', 'ok')
+									: badge('未启用', 'mute'),
+								E('button', {
+									'class': 'cbi-button ' + (iso.active ? 'cbi-button-reset' : 'cbi-button-apply'),
+									style: 'padding:3px 10px;font-size:12px;margin-left:6px;',
+									'disabled': self.isoBusy ? 'disabled' : null,
+									'click': function () {
+										self.isoBusy = true;
+										self.rerenderTabBody();
+										callApi('audit_isolation', { enable: !iso.active }).then(function (r) {
+											self.isoBusy = false;
+											if (r && r.isolation) {
+												self.lastAudit = self.lastAudit || {};
+												self.lastAudit.isolation = r.isolation;
+											}
+											ui.addNotification(null, E('p', r && r.ok ? (!iso.active ? '已在软路由创建 inet modem_probe_guard，阻断光猫主动出网（保留内网管理互通）。' : '已关闭软路由出网隔离表。') : ('操作失败: ' + ((r && r.error) || ''))), (r && r.ok) ? 'info' : 'danger');
+											self.rerenderTabBody();
+										});
+									}
+								}, self.isoBusy ? '处理中...' : (iso.active ? '关闭出网隔离' : '一键隔离光猫出网'))
+							]),
+							E('th', {}, '探针域名拦截清单'),
+							E('td', {}, [
+								E('span', { 'class': 'mp-mono', style: 'font-size:11.5px;margin-right:8px;' }, (iso.probe_block_list || ['189cube.com', '189smarthome.com', 'securitycat.damddos.com', '101.89.180.237']).join(', ')),
+								E('button', {
+									'class': 'cbi-button',
+									style: 'padding:2px 8px;font-size:11.5px;',
+									'click': function () {
+										var list = (iso.probe_block_list || []).filter(function (x) { return x.indexOf('.') >= 0 && !/^\d+(\.\d+){3}$/.test(x); });
+										var txt = '! Telecom DPI & SafeCat probe C2 blocklist\n' + list.map(function (d) { return '||' + d + '^'; }).join('\n') + '\n';
+										downloadText('modem_probe_adguard_block.txt', txt);
+									}
+								}, '下载 AdGuard 规则')
+							])
+						])
+					])
+				]),
+
+				advice.length ? E('div', { 'class': 'mp-note', style: 'border-left:3px solid #d97706;' }, advice.map(function (a) {
+					return E('div', {}, '• ' + a);
+				})) : '',
+
+				E('h5', { style: 'margin:10px 0 6px;' }, '宿主机监听端口与 WAN 防护暴露矩阵 (' + listeners.length + ')'),
+				E('table', { 'class': 'mp-table', style: 'margin-bottom:10px;' }, [
+					E('thead', {}, E('tr', {}, [
+						E('th', {}, '协议'), E('th', {}, '监听地址'), E('th', {}, '进程'), E('th', {}, 'WAN 拦截'), E('th', {}, '风险/说明')
+					])),
+					E('tbody', {}, listeners.length ? listeners.map(function (l) {
+						return E('tr', {}, [
+							E('td', { 'class': 'mp-mono' }, l.proto),
+							E('td', { 'class': 'mp-mono' }, l.local_addr),
+							E('td', { 'class': 'mp-mono' }, l.process),
+							E('td', {}, l.wan_dropped ? badge('WAN已DROP', 'ok') : badge('无WAN规则', 'warn')),
+							E('td', {}, [badge(l.severity.toUpperCase(), sevTone(l.severity)), E('span', { style: 'font-size:12px;' }, l.note)])
+						]);
+					}) : [E('tr', {}, E('td', { colspan: '5' }, '无非回环监听端口'))])
+				]),
+
+				E('h5', { style: 'margin:10px 0 6px;' }, '关键宿主机守护进程状态'),
+				E('div', { 'class': 'mp-row', style: 'margin-bottom:10px;' }, daemons.map(function (d) {
+					return badge(d.name + ': ' + (d.running ? '运行中' : '未运行'), d.name === 'msecprobe' ? (d.running ? 'bad' : 'ok') : (d.running ? 'info' : 'mute'));
+				})),
+
+				outbound.length ? E('div', { style: 'margin-bottom:8px;' }, [
+					E('h5', { style: 'margin:6px 0;' }, '活跃外部 TCP 连接 (' + outbound.length + ')'),
+					E('pre', { 'class': 'mp-pre' }, outbound.map(function (c) {
+						return c.proto + ' ' + c.local_addr + ' -> ' + c.remote_addr + ' [' + c.state + '] ' + c.process;
+					}).join('\n'))
+				]) : '',
+
+				natRules.length ? E('div', {}, [
+					E('h5', { style: 'margin:6px 0;' }, 'iptables NAT 残留链规则 (FWK_APP_PRE / POST / dnsHiJack_nat)'),
+					E('pre', { 'class': 'mp-pre', style: 'max-height:140px;' }, natRules.join('\n'))
+				]) : ''
+			]) : E('div', { 'class': 'mp-note', style: 'margin-bottom:0;' }, '点击右上角「立即只读体检」从光猫实时拉取宿主机安全审计信息。')
+		]);
+
+		// ---- Card 2: Live DPI Signature Exporter (OpenGFW / OAF / AdGuard / Domains) ----
+		var runExport = function () {
+			if (self.expBusy) return;
+			self.expBusy = true;
+			self.rerenderTabBody();
+			var selCats = Object.keys(ec.categories || {}).filter(function (k) { return ec.categories[k]; });
+			callApi('lab_rules_export', {
+				format: ec.format,
+				categories: selCats,
+				start_id: parseInt(ec.start_id, 10) || 9001,
+				opengfw_action: ec.opengfw_action,
+				include_probe_block: !!ec.include_probe_block
+			}).then(function (r) {
+				self.expBusy = false;
+				self.lastExport = r;
+				if (!r || !r.ok) {
+					ui.addNotification(null, E('p', '规则生成失败: ' + ((r && r.error) || '未知错误')), 'danger');
+				}
+				self.rerenderTabBody();
+			}, function (err) {
+				self.expBusy = false;
+				ui.addNotification(null, E('p', '规则生成异常: ' + String(err)), 'danger');
+				self.rerenderTabBody();
+			});
+		};
+
+		var exportCard = E('div', { 'class': 'mp-card' }, [
+			E('div', { 'class': 'mp-row', style: 'justify-content:space-between;' }, [
+				E('h4', { style: 'margin:0;' }, '光猫 DPI 特征库导出器（适配 OpenGFW / iStoreOS OAF / AdGuardHome）'),
+				E('div', { 'class': 'mp-row', style: 'margin:0;' }, [
+					badge('当前库: ' + (catMeta.source === 'modem_live' ? '本机光猫实时同步' : '内置参考样本') + ' · ' + (catMeta.total || 0) + ' 款 / ' + (catMeta.total_domains || 0) + ' 域名', catMeta.source === 'modem_live' ? 'ok' : 'info'),
+					E('button', {
+						'class': 'cbi-button cbi-button-action',
+						'disabled': self.appPickerBusy ? 'disabled' : null,
+						'click': function () {
+							self.appPickerBusy = true;
+							self.rerenderTabBody();
+							callApi('lab_app_catalog', 'refresh').then(function (r) {
+								self.appPickerBusy = false;
+								if (r && r.ok) self.fullAppCatalog = r;
+								ui.addNotification(null, E('p', (r && r.refresh_msg) || '同步完成'), (r && r.refresh_ok) ? 'info' : 'warning');
+								self.rerenderTabBody();
+							});
+						}
+					}, self.appPickerBusy ? '读取解密中...' : '从光猫实时同步全量 m01_sig.bin')
+				])
+			]),
+			E('div', { 'class': 'mp-note' }, '直接从当前接入的光猫拉取并解密 b01odmv3/m01_sig.bin，按软路由格式导出规则，方便桥接模式用户在软路由侧做统一分流与审计（不直接覆盖软路由现有配置）。'),
+			E('div', { 'class': 'mp-form-grid' }, [
+				E('div', { 'class': 'mp-field' }, [
+					E('label', {}, '导出格式'),
+					E('select', {
+						'change': function (ev) { ec.format = ev.target.value; self.rerenderTabBody(); }
+					}, [
+						E('option', { value: 'opengfw', selected: ec.format === 'opengfw' ? 'selected' : null }, 'OpenGFW 聚合规则 (/etc/opengfw/rules.yaml)'),
+						E('option', { value: 'oaf', selected: ec.format === 'oaf' ? 'selected' : null }, 'iStoreOS OAF 扩展库 (/etc/appfilter/feature.cfg)'),
+						E('option', { value: 'adguard', selected: ec.format === 'adguard' ? 'selected' : null }, 'AdGuardHome 规则 (||domain^)'),
+						E('option', { value: 'domains', selected: ec.format === 'domains' ? 'selected' : null }, '纯域名清单 (每行一个)')
+					])
+				]),
+				ec.format === 'opengfw' ? E('div', { 'class': 'mp-field' }, [
+					E('label', {}, 'OpenGFW 匹配动作'),
+					E('select', {
+						'change': function (ev) { ec.opengfw_action = ev.target.value; }
+					}, [
+						E('option', { value: 'allow', selected: ec.opengfw_action === 'allow' ? 'selected' : null }, 'allow + log (纯审计观测，推荐)'),
+						E('option', { value: 'block', selected: ec.opengfw_action === 'block' ? 'selected' : null }, 'block + log (阻断测试)')
+					])
+				]) : (ec.format === 'oaf' ? E('div', { 'class': 'mp-field' }, [
+					E('label', {}, 'OAF 起始应用 ID'),
+					E('input', {
+						type: 'number', value: String(ec.start_id || 9001),
+						'input': function (ev) { ec.start_id = parseInt(ev.target.value, 10) || 9001; }
+					})
+				]) : E('div', {})),
+				E('div', { 'class': 'mp-field' }, [
+					E('label', {}, '额外安全规则'),
+					E('label', { style: 'display:flex;align-items:center;gap:6px;font-weight:400;margin-top:4px;' }, [
+						E('input', {
+							type: 'checkbox',
+							checked: ec.include_probe_block ? 'checked' : null,
+							'change': function (ev) { ec.include_probe_block = !!ev.target.checked; }
+						}),
+						'附加屏蔽光猫探针 C2 域名（OpenGFW / AdGuard）'
+					])
+				])
+			]),
+			cats.length ? E('div', { 'class': 'mp-row', style: 'margin-bottom:10px;' }, [
+				E('span', { style: 'font-size:12px;font-weight:700;margin-right:4px;' }, '按分类筛选（不选则导出全部分类）：')
+			].concat(cats.map(function (c) {
+				var on = !!(ec.categories && ec.categories[c.name]);
+				return E('button', {
+					'class': 'mp-cat-pill' + (on ? ' active' : ''),
+					'click': function () {
+						ec.categories[c.name] = !on;
+						self.rerenderTabBody();
+					}
+				}, c.name + ' (' + c.count + ')');
+			}))) : '',
+			E('div', { 'class': 'mp-row' }, [
+				E('button', {
+					'class': 'cbi-button cbi-button-apply',
+					'disabled': self.expBusy ? 'disabled' : null,
+					'click': runExport
+				}, self.expBusy ? '生成中...' : '生成导出规则'),
+				exp.ok && exp.content ? E('button', {
+					'class': 'cbi-button cbi-button-action',
+					'click': function () { downloadText(exp.filename || 'rules.txt', exp.content); }
+				}, '下载 ' + (exp.filename || '规则文件')) : ''
+			]),
+			exp.notice ? E('div', { 'class': 'mp-note', style: 'margin-top:8px;' }, exp.notice) : '',
+			exp.ok && exp.content ? E('div', { style: 'margin-top:8px;' }, [
+				E('div', { style: 'font-size:12px;margin-bottom:4px;' }, '已生成 ' + (exp.rule_count || 0) + ' 条规则（覆盖 ' + (exp.app_count || 0) + ' 款应用 / ' + (exp.domain_count || 0) + ' 个独立域名），预览前 4000 字符：'),
+				E('pre', { 'class': 'mp-pre', style: 'max-height:220px;' }, exp.content.slice(0, 4000))
+			]) : ''
+		]);
+
+		// ---- Card 3: Read-Only Hardware Profile & MTD Flash Guard ----
+		var hwCard = E('div', { 'class': 'mp-card' }, [
+			E('div', { 'class': 'mp-row', style: 'justify-content:space-between;' }, [
+				E('h4', { style: 'margin:0;' }, '硬件档案与关键分区只读巡检 (/proc/capability & /proc/mtd)'),
+				E('button', {
+					'class': 'cbi-button cbi-button-action',
+					'click': function () {
+						callApi('hw_profile').then(function (r) {
+							if (r) self.lastHwProfile = r;
+							self.rerenderTabBody();
+						});
+					}
+				}, '读取硬件与分区档案')
+			]),
+			hw.ok ? E('div', {}, [
+				E('table', { 'class': 'mp-table', style: 'margin-bottom:10px;' }, [
+					E('tbody', {}, [
+						E('tr', {}, [
+							E('th', { style: 'width:150px;' }, '机型 / vid / SoC'),
+							E('td', { 'class': 'mp-mono' }, (hw.board_type || '-') + ' / vid=' + (hw.vid || '-') + ' / ' + (hw.cpu_name || '-')),
+							E('th', { style: 'width:150px;' }, 'I2C 光路设备'),
+							E('td', { 'class': 'mp-mono' }, i2cDevs.length ? i2cDevs.join(', ') : '-')
+						]),
+						E('tr', {}, [
+							E('th', {}, '2.5G 口 (eth0)'),
+							E('td', { 'class': 'mp-mono', colspan: '3' }, hw.eth0_line || hw.ethernet_mac_raw || '-')
+						])
+					])
+				]),
+				(hw.warnings && hw.warnings.length) ? E('div', { 'class': 'mp-note', style: 'border-left:3px solid #dc2626;' }, hw.warnings.map(function (w) {
+					return E('div', {}, '⚠ ' + w);
+				})) : '',
+				E('table', { 'class': 'mp-table' }, [
+					E('thead', {}, E('tr', {}, [
+						E('th', {}, 'MTD 设备'), E('th', {}, '分区名称'), E('th', {}, '大小'), E('th', {}, '十六进制长度'), E('th', {}, '擦除块')
+					])),
+					E('tbody', {}, mtdParts.map(function (p) {
+						var isKey = p.name === 'parameter tags' || p.name === 'u-boot';
+						return E('tr', {}, [
+							E('td', { 'class': 'mp-mono' }, p.dev),
+							E('td', { style: isKey ? 'font-weight:700;' : '' }, [p.name, p.name === 'parameter tags' ? badge('核心校准区', 'bad') : '']),
+							E('td', { 'class': 'mp-mono' }, p.size_mib),
+							E('td', { 'class': 'mp-mono' }, p.size_hex),
+							E('td', { 'class': 'mp-mono' }, p.erase_hex)
+						]);
+					}))
+				])
+			]) : E('div', { 'class': 'mp-note', style: 'margin-bottom:0;' }, '点击右上角按钮只读读取 /proc/capability 与 /proc/mtd 分区表。')
+		]);
+
+		return E('div', {}, [auditCard, exportCard, hwCard]);
+	},
+
 	// ======================== TAB 6: DNS & BACKUP ========================
 	renderTabDns: function () {
 		var self = this;
@@ -2399,10 +2766,12 @@ return view.extend({
 		var self = this;
 		var st = this.lastStatus || {};
 		var m = st.metrics || {};
+		var caps = st.caps || this.lastCaps || {};
 		var lab = st.lab || {};
 		var hr = lab.hredirect || {};
 		var pol = lab.pktpolicy || {};
 		var ufr = lab.urlredir || {};
+		var sc = lab.safecat || {};
 		var catalog = lab.app_catalog || [];
 		var cfg = this.labCfg;
 		var defaultLanding = 'http://' + window.location.hostname + ':19080/';
@@ -2800,7 +3169,69 @@ return view.extend({
 			])
 		]);
 
-		return E('div', {}, [hrCard, polCard, ufCard]);
+		// ---- Card 4: SafeCat ipset IP Block Lab ----
+		var isBridge = caps.wan_mode_summary === 'bridge';
+		var scCard = E('div', { 'class': 'mp-card' }, [
+			E('div', { 'class': 'mp-row', style: 'justify-content:space-between;' }, [
+				E('h4', { style: 'margin:0;' }, '安全猫 ipset 单目标 IP 封禁实验 (safecat / safecatv6 · safeCat_filter)'),
+				E('div', { 'class': 'mp-row', style: 'margin:0;' }, [
+					sc.active
+						? badge('生效中 · ' + ((sc.ips || []).length) + ' 个IP · 剩余 ' + fmtDur(sc.expires_in_sec || 0) + ' · 拦截 ' + (sc.drop_pkts || 0) + ' 包', 'bad')
+						: badge('未开启', 'mute'),
+					badge(isBridge ? '纯桥接下仅对三层流量有效 · 路由模式可直接拦截上网' : '路由模式可用', isBridge ? 'warn' : 'ok')
+				])
+			]),
+			E('div', { 'class': 'mp-note' }, '通过向光猫内核预置的 safecat / safecatv6 集合临时注入目标公网 IP 进行 DROP 测试（强白名单校验：自动禁止回环、光猫管理 /24 网段及软路由回连 IP，到期自动从集合精确删除）。'),
+			E('div', { 'class': 'mp-form-grid' }, [
+				E('div', { 'class': 'mp-field' }, [
+					E('label', {}, '测试目标 IPv4 / IPv6（逗号或空格分隔）'),
+					E('div', { style: 'display:flex;flex-wrap:wrap;gap:5px;align-items:center;' }, [
+						E('input', {
+							type: 'text', value: cfg.sc_ips, placeholder: '如 1.1.1.1, 223.5.5.5', style: 'flex:1 1 160px;',
+							'input': function (ev) { cfg.sc_ips = ev.target.value; }
+						})
+					].concat(['1.1.1.1', '8.8.8.8', '223.5.5.5'].map(function (ip) {
+						return E('button', {
+							'class': 'cbi-button' + (cfg.sc_ips === ip ? ' cbi-button-action' : ''),
+							style: 'padding:3px 7px;font-size:11.5px;',
+							'click': function () { cfg.sc_ips = ip; self.rerenderTabBody(); }
+						}, ip);
+					})))
+				]),
+				E('div', { 'class': 'mp-field' }, [
+					E('label', {}, '持续时长（10–1800 秒，到点自动删除）'),
+					makeDurPicker('sc_dur')
+				])
+			]),
+			E('div', { 'class': 'mp-row' }, [
+				E('button', {
+					'class': 'cbi-button ' + (sc.active ? 'cbi-button-reset' : 'cbi-button-apply'),
+					'disabled': self.scBusy ? 'disabled' : null,
+					'click': ui.createHandlerFn(this, function () {
+						if (self.scBusy) return;
+						var stopping = !!sc.active;
+						self.scBusy = true;
+						self.rerenderTabBody();
+						var ips = (cfg.sc_ips || '').split(/[\s,;]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+						var p = stopping
+							? callApi('lab_safecat_stop')
+							: callApi('lab_safecat_start', { ips: ips, duration_sec: cfg.sc_dur });
+						return p.then(function (r) {
+							self.scBusy = false;
+							ui.addNotification(null, E('p', stopping
+								? '已清除本次实验加入 safecat / safecatv6 的测试 IP。'
+								: (r.ok ? ('已加入 safecat 集合（' + fmtDur(cfg.sc_dur) + '后自动移除）。') : ('开启失败: ' + (r.error || '')))), r.ok ? 'info' : 'danger');
+							return self.refreshStatusOnly(true);
+						}, function () {
+							self.scBusy = false;
+							self.rerenderTabBody();
+						});
+					})
+				}, self.scBusy ? '执行中...' : (sc.active ? '停止并清除测试 IP' : '加入 safecat 封禁实验'))
+			])
+		]);
+
+		return E('div', {}, [hrCard, polCard, ufCard, scCard]);
 	},
 
 	// ======================== TAB 8: MODEM WEB TERMINAL ========================
@@ -3185,6 +3616,9 @@ return view.extend({
 					capRow('b01odmv3 (m01-b01.ko) DPI', !!caps.has_b01_plugin, badge('抓包全支持 · 阻断仅路由', 'info'), '桥接模式支持全量 PPPoE 流量画像；路由模式下额外支持内核 HTTP 302 强跳与 AppID/端口掐流'),
 					capRow('urlRedir / urlfilter 引擎', !!caps.has_urlredir, badge('仅路由模式', 'warn'), '/proc/urlRedir_enable 内核 URL 重定向开关，仅对光猫 L3 IPv4 转发流量触发'),
 					capRow('ebtables dnshijack 扩展', !!caps.has_ebt_dns, badge('仅普通 IP 帧', 'warn'), '单域名桥接 DNS 伪造规则，内核不解封 0x8864 PPPoE 帧'),
+					capRow('隐藏探针 msec_probe（安全猫）', !!caps.has_msec_probe, badge('安全审计', 'info'), '固件内置第二套探针，支持在「安全审计与导出」只读核查运行态与应急清空'),
+					capRow('安全猫 safecat / safecatv6 ipset', !!caps.has_safecat_ipset, badge('仅路由模式', 'warn'), '内核预置 IP 黑名单集合，在「内核实验」中支持带管理网段白名单与 TTL 的实验封禁'),
+					capRow('/proc/capability 硬件档案', !!caps.has_capability_proc, badge('只读巡检', 'ok'), '导出型号 vid、2.5G 口协商信息、I2C 光路总线与 MTD 分区表'),
 					capRow('网页实时终端 (Telnet 代理)', !!caps.online, badge('桥接 + 路由', 'ok'), '由软路由后端直连光猫 Telnet 23 端口，零依赖光猫内置 diagterm/opmaintainv3 插件')
 				])
 			])
@@ -3462,6 +3896,7 @@ return view.extend({
 			{ id: 'wan', label: 'WAN 与桥接' },
 			{ id: 'reg', label: '设备注册与 PON' },
 			{ id: 'lansec', label: 'LAN 与安全' },
+			{ id: 'audit', label: '安全审计与导出' },
 			{ id: 'traffic', label: '流量监测' },
 			{ id: 'dns', label: 'DNS 与备份' },
 			{ id: 'lab', label: '内核实验' },
@@ -3476,6 +3911,23 @@ return view.extend({
 					self.rerenderTopBar();
 					self.rerenderTabBar();
 					self.rerenderTabBody();
+					if (tb.id === 'audit') {
+						if (!self.lastAudit && !self.auditBusy) {
+							callApi('audit_host').then(function (r) {
+								if (r) { self.lastAudit = r; self.rerenderTabBody(); }
+							});
+						}
+						if (!self.lastHwProfile) {
+							callApi('hw_profile').then(function (r) {
+								if (r) { self.lastHwProfile = r; self.rerenderTabBody(); }
+							});
+						}
+						if (!self.fullAppCatalog) {
+							callApi('lab_app_catalog').then(function (r) {
+								if (r && r.ok && Array.isArray(r.items)) { self.fullAppCatalog = r; self.rerenderTabBody(); }
+							});
+						}
+					}
 					if (tb.id === 'lab') {
 						if (!self.lastUrlFilter) {
 							callApi('lab_urlfilter_status').then(function (r) {
@@ -3524,6 +3976,7 @@ return view.extend({
 		else if (this.activeTab === 'wan') body = this.renderTabWan();
 		else if (this.activeTab === 'reg') body = this.renderTabReg();
 		else if (this.activeTab === 'lansec') body = this.renderTabLanSec();
+		else if (this.activeTab === 'audit') body = this.renderTabAudit();
 		else if (this.activeTab === 'traffic') body = this.renderTabTraffic();
 		else if (this.activeTab === 'lab') body = this.renderTabLab();
 		else if (this.activeTab === 'term') body = this.renderTabTerm();

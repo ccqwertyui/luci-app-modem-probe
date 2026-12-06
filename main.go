@@ -87,6 +87,7 @@ func runDaemon() {
 				modem.PollMetrics()
 				lab.RefreshHRedirStat()
 				lab.RefreshPktPolicyStat()
+				lab.RefreshSafeCatStat()
 			case <-tickExp.C:
 				modem.ExpireEbtRules()
 				modem.ExpireDnsCheat()
@@ -415,6 +416,68 @@ func runDaemon() {
 			return
 		}
 		writeJSON(w, 200, GetFullAppCatalogMeta())
+	})
+
+	mux.HandleFunc("/api/lab/rules/export", func(w http.ResponseWriter, r *http.Request) {
+		var req RuleExportReq
+		if r.Body != nil {
+			_ = json.NewDecoder(io.LimitReader(r.Body, 16384)).Decode(&req)
+		}
+		writeJSON(w, 200, ExportAppRules(req))
+	})
+
+	mux.HandleFunc("/api/lab/safecat/start", func(w http.ResponseWriter, r *http.Request) {
+		var req SafeCatStartReq
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		res, err := lab.StartSafeCat(req)
+		if err != nil {
+			writeJSON(w, 200, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, res)
+	})
+
+	mux.HandleFunc("/api/lab/safecat/stop", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, lab.StopSafeCat())
+	})
+
+	// 6f. Host Security Audit, Router Egress Isolation & Hardware Profile
+	mux.HandleFunc("/api/audit/host", func(w http.ResponseWriter, r *http.Request) {
+		rep, err := modem.RunHostSecurityAudit()
+		if err != nil && !rep.OK {
+			writeJSON(w, 200, rep)
+			return
+		}
+		writeJSON(w, 200, rep)
+	})
+
+	mux.HandleFunc("/api/audit/msec_stop", func(w http.ResponseWriter, r *http.Request) {
+		rep, _ := modem.NeutralizeMsecProbe()
+		writeJSON(w, 200, rep)
+	})
+
+	mux.HandleFunc("/api/audit/isolation", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Enable bool `json:"enable"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1024)).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		st := SetRouterModemIsolation(LoadAppConfig().ModemHost, req.Enable)
+		writeJSON(w, 200, map[string]interface{}{
+			"ok":        st.Error == "",
+			"isolation": st,
+			"error":     st.Error,
+		})
+	})
+
+	mux.HandleFunc("/api/hw/profile", func(w http.ResponseWriter, r *http.Request) {
+		prof, _ := modem.GetHardwareProfile()
+		writeJSON(w, 200, prof)
 	})
 
 	mux.HandleFunc("/api/term/exec", func(w http.ResponseWriter, r *http.Request) {
@@ -808,6 +871,20 @@ func runAPI(args []string) {
 			path += "?refresh=1"
 		}
 		out, err = callLocal("GET", path, nil)
+	case "lab_rules_export":
+		out, err = callLocal("POST", "/api/lab/rules/export", []byte(arg1))
+	case "lab_safecat_start":
+		out, err = callLocal("POST", "/api/lab/safecat/start", []byte(arg1))
+	case "lab_safecat_stop":
+		out, err = callLocal("POST", "/api/lab/safecat/stop", nil)
+	case "audit_host":
+		out, err = callLocal("GET", "/api/audit/host", nil)
+	case "audit_msec_stop":
+		out, err = callLocal("POST", "/api/audit/msec_stop", nil)
+	case "audit_isolation":
+		out, err = callLocal("POST", "/api/audit/isolation", []byte(arg1))
+	case "hw_profile":
+		out, err = callLocal("GET", "/api/hw/profile", nil)
 	case "term_exec":
 		out, err = callLocal("POST", "/api/term/exec", []byte(arg1))
 	case "cfg_get":

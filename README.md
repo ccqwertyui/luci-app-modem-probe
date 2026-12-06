@@ -4,6 +4,7 @@ OpenWrt / iStoreOS 软路由用的中兴光猫 LuCI 控制面板，通过 Telnet
 
 > [!WARNING]
 > **兼容性说明**
+>
 > - 仅在**电信版中兴 ZXHN F7005TV3**（固件 `V4.3.0P1T1` / Linux `5.4.196` `aarch64`）上完成实机测试。
 > - 其他型号电信光猫及移动/联通版均未实机验证，修改配置前请先在面板创建**配置快照**。
 
@@ -27,12 +28,14 @@ OpenWrt / iStoreOS 软路由用的中兴光猫 LuCI 控制面板，通过 Telnet
 前往 [Releases](../../releases) 按软路由架构下载安装包（`x86_64` 或 `arm64`）：
 
 - **`.run`（推荐）**：iStoreOS 可直接在商店「手动安装」拖入；SSH 安装：
+
   ```sh
-  sh /tmp/luci-app-modem-probe_1.0.1_x86_64.run
-  # 卸载：sh /tmp/luci-app-modem-probe_1.0.1_x86_64.run --uninstall
+  sh /tmp/luci-app-modem-probe_1.1.0_x86_64.run
+  # 卸载：sh /tmp/luci-app-modem-probe_1.1.0_x86_64.run --uninstall
   ```
-- **`.apk`（OpenWrt 25.12+ / apk 版系统）**：`apk add --allow-untrusted /tmp/luci-app-modem-probe_1.0.1_x86_64.apk`
-- **`.ipk`（传统 opkg 系统）**：`opkg install /tmp/luci-app-modem-probe_1.0.1_x86_64.ipk`
+
+- **`.apk`（OpenWrt 25.12+ / apk 版系统）**：`apk add --allow-untrusted /tmp/luci-app-modem-probe_1.1.0_x86_64.apk`
+- **`.ipk`（传统 opkg 系统）**：`opkg install /tmp/luci-app-modem-probe_1.1.0_x86_64.ipk`
 
 装完刷新浏览器，打开 **服务 → 光猫控制面板 → 连接设置**，填入光猫 IP、Telnet 端口和账号密码保存连接即可（回连监听地址可留空，由软路由自动探测；配置保存在 `/etc/modem-probe/config.json`，权限 `0600`）。
 
@@ -45,7 +48,9 @@ OpenWrt / iStoreOS 软路由用的中兴光猫 LuCI 控制面板，通过 Telnet
 - **网页 Telnet 终端**：内置 WebSocket 转 Telnet 代理，直接在浏览器敲光猫命令。
 - **本地 DPI 流量观测**：复用光猫自带的 `m01-b01.ko` 探针并剥离云端上报，仅推回软路由本地，支持在桥接模式下解包 PPPoE 帧抓取 HTTP / HTTPS / DNS / QUIC 记录。
 - **单设备 DNS 测试沙盒**：通过独立 `nftables` 表（`inet modem_probe`）仅接管局域网内指定的一台设备，测试网桥层 `dnscheat` 与本地跳转落地页（支持自定义图片和倒计时自动还原），不影响其他设备。
-- **内核实验面板**：支持查看与下发 `hredirect`、`pktpolicy`（417 款 AppID / 端口策略，支持从光猫 `m01_sig.bin` 更新）、`urlRedir`、`ebtables dnshijack`。
+- **内核实验面板**：支持查看与下发 `hredirect`、`pktpolicy`（410+ 款 AppID / 端口策略，支持从光猫 `m01_sig.bin` 实时解密更新）、`urlRedir`、`ebtables dnshijack`，以及带管理网段白名单保护的安全猫 `safecat`/`safecatv6` IP 封禁实验。
+- **宿主机安全体检与探针隔离**：只读扫描光猫监听端口暴露面、外联连接、SAF 外独立预置探针（`msec_probe` / 安全猫）及内核 `safecat` 集合，支持纯内存应急停用并在软路由侧一键开启 `nftables` 出网隔离。
+- **DPI 特征库在线导出与硬件巡检**：从当前接入光猫实时解密 `m01_sig.bin`，一键导出为 **OpenGFW (`rules.yaml`)**、**iStoreOS OAF (`feature.cfg`)**、**AdGuardHome** 或纯域名清单；并支持只读查看 `/proc/capability` 硬件档案与 `/proc/mtd` 分区表。
 
 ---
 
@@ -54,9 +59,10 @@ OpenWrt / iStoreOS 软路由用的中兴光猫 LuCI 控制面板，通过 Telnet
 | 功能 | 桥接模式（软路由拨号） | 路由模式（光猫拨号） |
 | :--- | :---: | :---: |
 | 硬件状态 / 插件管理 / DB 配置 / 网页终端 | 可用 | 可用 |
+| 宿主机安全体检 / 软路由隔离 / DPI 规则导出 | 可用 | 可用 |
 | 本地 DPI 流量抓取（支持 PPPoE 解包） | 可用 | 可用 |
 | `dnscheat` 网桥 DNS 验证 & 单设备沙盒 | 可用 | 可用 |
-| `hredirect` / `pktpolicy` / `urlRedir` | 仅可读写配置 | 可实际拦截 |
+| `hredirect` / `pktpolicy` / `urlRedir` / `safecat` | 仅可读写或仅限非桥接三层流量 | 可实际拦截 |
 | `ebtables dnshijack` | 仅限非 PPPoE 帧 | 可触发 |
 
 ---

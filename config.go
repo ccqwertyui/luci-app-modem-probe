@@ -28,21 +28,24 @@ type AppConfig struct {
 }
 
 type ModemCapabilities struct {
-	Online         bool   `json:"online"`
-	Error          string `json:"error,omitempty"`
-	ModelName      string `json:"model_name"`
-	Arch           string `json:"arch"`
-	KernelVer      string `json:"kernel_ver"`
-	HasSendcmd     bool   `json:"has_sendcmd"`
-	HasDnsCheat    bool   `json:"has_dnscheat"`
-	HasB01Plugin   bool   `json:"has_b01_plugin"`
-	HasUrlRedir    bool   `json:"has_urlredir"`
-	HasEbtDns      bool   `json:"has_ebt_dns"`
-	HasDiagterm    bool   `json:"has_diagterm"`
-	WanModeSummary string `json:"wan_mode_summary"` // "bridge" | "router" | "mixed" | "unknown"
-	RouterIngestIP string `json:"router_ingest_ip"`
-	IngestReachOK  bool   `json:"ingest_reach_ok"`
-	CheckedAt      int64  `json:"checked_at"`
+	Online            bool   `json:"online"`
+	Error             string `json:"error,omitempty"`
+	ModelName         string `json:"model_name"`
+	Arch              string `json:"arch"`
+	KernelVer         string `json:"kernel_ver"`
+	HasSendcmd        bool   `json:"has_sendcmd"`
+	HasDnsCheat       bool   `json:"has_dnscheat"`
+	HasB01Plugin      bool   `json:"has_b01_plugin"`
+	HasUrlRedir       bool   `json:"has_urlredir"`
+	HasEbtDns         bool   `json:"has_ebt_dns"`
+	HasDiagterm       bool   `json:"has_diagterm"`
+	HasMsecProbe      bool   `json:"has_msec_probe"`
+	HasSafeCatIpset   bool   `json:"has_safecat_ipset"`
+	HasCapabilityProc bool   `json:"has_capability_proc"`
+	WanModeSummary    string `json:"wan_mode_summary"` // "bridge" | "router" | "mixed" | "unknown"
+	RouterIngestIP    string `json:"router_ingest_ip"`
+	IngestReachOK     bool   `json:"ingest_reach_ok"`
+	CheckedAt         int64  `json:"checked_at"`
 }
 
 var cfgMu sync.RWMutex
@@ -236,6 +239,9 @@ func (m *ModemClient) ProbeCapabilities() ModemCapabilities {
 		"echo '@@UR@@'; [ -e /proc/urlRedir_enable ] && echo YES || echo NO",
 		"echo '@@EBT@@'; ebtables -h dnshijack 2>&1 | grep -qi domain-name && echo YES || echo NO",
 		"echo '@@DIAG@@'; ls /opt/upt/framework/saf/rootfs/opt/apps/opmaintain/diagapps/diagterm /opt/upt/apps/apps/opt/preinstall/opmaintainv3/files/diagterm 2>/dev/null | sed -n 1p",
+		"echo '@@MSEC@@'; ([ -d /kmodule/msec_probe ] || [ -f /kmodule/bin/msec_probe.sh ]) && echo YES || echo NO",
+		"echo '@@SCAT@@'; ipset list safecat >/dev/null 2>&1 && echo YES || echo NO",
+		"echo '@@CAPPROC@@'; [ -d /proc/capability ] && echo YES || echo NO",
 		fmt.Sprintf("echo '@@INGEST@@'; wget -q -O - -T 3 %s >/dev/null 2>&1 && echo OK || echo FAIL", ingestURL),
 	}, "; ")
 
@@ -261,6 +267,9 @@ func (m *ModemClient) ProbeCapabilities() ModemCapabilities {
 	caps.HasUrlRedir = strings.Contains(sec["UR"], "YES")
 	caps.HasEbtDns = strings.Contains(sec["EBT"], "YES")
 	caps.HasDiagterm = strings.Contains(sec["DIAG"], "diagterm")
+	caps.HasMsecProbe = strings.Contains(sec["MSEC"], "YES")
+	caps.HasSafeCatIpset = strings.Contains(sec["SCAT"], "YES")
+	caps.HasCapabilityProc = strings.Contains(sec["CAPPROC"], "YES")
 	caps.IngestReachOK = strings.Contains(sec["INGEST"], "OK")
 
 	for _, r := range parseSendcmdTable("<Tbl><Row No=\"0\">" + sec["MODEL"] + "</Row></Tbl>") {

@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -22,10 +24,13 @@ var embeddedAppCatalogJSON []byte
 var (
 	catalogMu      sync.RWMutex
 	fullAppCatalog []AppCatalogItem
+	fullAppDomains map[int][]string
 	appNameIndex   map[int]string
+	totalDomains   int
 	catalogSource  = "embedded"
 	catalogVersion = "23.2.6.15"
 	catalogUpdated int64
+	reCleanHost    = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
 )
 
 var popularAppIDSet = map[int]bool{
@@ -39,20 +44,36 @@ var popularAppIDSet = map[int]bool{
 func init() {
 	var items []AppCatalogItem
 	if err := json.Unmarshal(embeddedAppCatalogJSON, &items); err == nil && len(items) > 0 {
-		setFullAppCatalog(items, "embedded", "23.2.6.15")
+		setFullAppCatalog(items, nil, "embedded", "23.2.6.15")
 	} else {
-		setFullAppCatalog(PopularAppCatalog, "fallback", "")
+		setFullAppCatalog(PopularAppCatalog, nil, "fallback", "")
 	}
 }
 
-func setFullAppCatalog(items []AppCatalogItem, source, version string) {
+func setFullAppCatalog(items []AppCatalogItem, domainMap map[int][]string, source, version string) {
 	idx := make(map[int]string, len(items))
+	fullDom := make(map[int][]string, len(items))
+	uniqDom := map[string]bool{}
 	for _, it := range items {
 		idx[it.ID] = it.Name
+		var list []string
+		if domainMap != nil && len(domainMap[it.ID]) > 0 {
+			list = append(list, domainMap[it.ID]...)
+		} else if len(it.Domains) > 0 {
+			list = append(list, it.Domains...)
+		}
+		if len(list) > 0 {
+			fullDom[it.ID] = list
+			for _, d := range list {
+				uniqDom[d] = true
+			}
+		}
 	}
 	catalogMu.Lock()
 	fullAppCatalog = items
+	fullAppDomains = fullDom
 	appNameIndex = idx
+	totalDomains = len(uniqDom)
 	catalogSource = source
 	if version != "" {
 		catalogVersion = version
@@ -65,6 +86,7 @@ func GetFullAppCatalogMeta() map[string]interface{} {
 	catalogMu.RLock()
 	items := make([]AppCatalogItem, len(fullAppCatalog))
 	copy(items, fullAppCatalog)
+	domCnt := totalDomains
 	src := catalogSource
 	ver := catalogVersion
 	upd := catalogUpdated
@@ -93,13 +115,14 @@ func GetFullAppCatalogMeta() map[string]interface{} {
 		}
 	}
 	return map[string]interface{}{
-		"ok":         true,
-		"total":      len(items),
-		"source":     src,
-		"version":    ver,
-		"updated_at": upd,
-		"categories": cats,
-		"items":      items,
+		"ok":            true,
+		"total":         len(items),
+		"total_domains": domCnt,
+		"source":        src,
+		"version":       ver,
+		"updated_at":    upd,
+		"categories":    cats,
+		"items":         items,
 	}
 }
 
@@ -191,13 +214,37 @@ func classifyAppEntry(aid int, name string) string {
 	}
 }
 
+func cleanSigDomain(v string) string {
+	d := strings.ToLower(strings.TrimSpace(v))
+	if d == "" || strings.ContainsAny(d, " \t\r\n") {
+		return ""
+	}
+	d = strings.TrimLeft(d, "*.")
+	if idx := strings.IndexByte(d, '/'); idx >= 0 {
+		d = d[:idx]
+	}
+	if idx := strings.IndexByte(d, ':'); idx >= 0 {
+		d = d[:idx]
+	}
+	if d == "" || net.ParseIP(d) != nil || !reCleanHost.MatchString(d) {
+		return ""
+	}
+	return d
+}
+
 // DecryptM01Sig decrypts & decompresses ZTE/Telecom b01odmv3 m01_sig.bin (magic 0x20221220, AES-128-ECB + zlib).
 func DecryptM01Sig(raw []byte) ([]AppCatalogItem, string, error) {
+	items, _, ver, err := DecryptM01SigDetailed(raw)
+	return items, ver, err
+}
+
+// DecryptM01SigDetailed decrypts m01_sig.bin and preserves full cleaned domain lists per AppID.
+func DecryptM01SigDetailed(raw []byte) ([]AppCatalogItem, map[int][]string, string, error) {
 	if len(raw) < 36 {
-		return nil, "", errors.New("m01_sig.bin 长度不足")
+		return nil, nil, "", errors.New("m01_sig.bin 长度不足")
 	}
 	if raw[0] != 0x20 || raw[1] != 0x22 || raw[2] != 0x12 || raw[3] != 0x20 {
-		return nil, "", fmt.Errorf("m01_sig.bin 魔数不匹配: %x", raw[0:4])
+		return nil, nil, "", fmt.Errorf("m01_sig.bin 魔数不匹配: %x", raw[0:4])
 	}
 	ver := fmt.Sprintf("%d.%d.%d.%d", raw[16], raw[17], raw[18], raw[19])
 	key := []byte{
@@ -209,11 +256,11 @@ func DecryptM01Sig(raw []byte) ([]AppCatalogItem, string, error) {
 		cipherData = cipherData[:len(cipherData)-rem]
 	}
 	if len(cipherData) == 0 {
-		return nil, ver, errors.New("m01_sig.bin 密文为空")
+		return nil, nil, ver, errors.New("m01_sig.bin 密文为空")
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
-		return nil, ver, err
+		return nil, nil, ver, err
 	}
 	plain := make([]byte, len(cipherData))
 	for off := 0; off < len(cipherData); off += aes.BlockSize {
@@ -221,45 +268,54 @@ func DecryptM01Sig(raw []byte) ([]AppCatalogItem, string, error) {
 	}
 	zr, err := zlib.NewReader(bytes.NewReader(plain))
 	if err != nil {
-		return nil, ver, fmt.Errorf("zlib 解压失败: %v", err)
+		return nil, nil, ver, fmt.Errorf("zlib 解压失败: %v", err)
 	}
 	defer zr.Close()
 	jsonBytes, err := io.ReadAll(zr)
 	if err != nil {
-		return nil, ver, fmt.Errorf("zlib 读取失败: %v", err)
+		return nil, nil, ver, fmt.Errorf("zlib 读取失败: %v", err)
 	}
 
 	var parsed struct {
 		AppDesc map[string]struct {
 			AppID int    `json:"appid"`
 			Name  string `json:"name"`
+			Stype string `json:"stype"`
 			Value string `json:"value"`
 		} `json:"appdesc"`
 		Sigs map[string]interface{} `json:"sigs"`
 	}
 	if err := json.Unmarshal(jsonBytes, &parsed); err != nil {
-		return nil, ver, fmt.Errorf("JSON 解析失败: %v", err)
+		return nil, nil, ver, fmt.Errorf("JSON 解析失败: %v", err)
 	}
 
 	apps := map[int]string{}
-	domains := map[int][]string{}
+	domainsFull := map[int][]string{}
+	domainsPreview := map[int][]string{}
 	for _, info := range parsed.AppDesc {
 		nm := strings.TrimSpace(info.Name)
 		if info.AppID > 0 && nm != "" && apps[info.AppID] == "" {
 			apps[info.AppID] = nm
 		}
-		v := strings.TrimSpace(info.Value)
-		if info.AppID > 0 && v != "" && !strings.ContainsAny(v, " /:") && (v[0] < '0' || v[0] > '9') {
-			lst := domains[info.AppID]
-			dup := false
-			for _, x := range lst {
-				if x == v {
-					dup = true
-					break
-				}
+		if info.AppID <= 0 || (info.Stype != "" && info.Stype != "domain") {
+			continue
+		}
+		cd := cleanSigDomain(info.Value)
+		if cd == "" {
+			continue
+		}
+		lst := domainsFull[info.AppID]
+		dup := false
+		for _, x := range lst {
+			if x == cd {
+				dup = true
+				break
 			}
-			if !dup && len(lst) < 2 {
-				domains[info.AppID] = append(lst, v)
+		}
+		if !dup {
+			domainsFull[info.AppID] = append(lst, cd)
+			if len(domainsPreview[info.AppID]) < 2 {
+				domainsPreview[info.AppID] = append(domainsPreview[info.AppID], cd)
 			}
 		}
 	}
@@ -289,7 +345,7 @@ func DecryptM01Sig(raw []byte) ([]AppCatalogItem, string, error) {
 	walkSigs(parsed.Sigs)
 
 	if len(apps) == 0 {
-		return nil, ver, errors.New("未解析到任何应用条目")
+		return nil, nil, ver, errors.New("未解析到任何应用条目")
 	}
 
 	items := make([]AppCatalogItem, 0, len(apps))
@@ -298,7 +354,7 @@ func DecryptM01Sig(raw []byte) ([]AppCatalogItem, string, error) {
 			ID:       aid,
 			Name:     nm,
 			Category: classifyAppEntry(aid, nm),
-			Domains:  domains[aid],
+			Domains:  domainsPreview[aid],
 			Popular:  popularAppIDSet[aid],
 		})
 	}
@@ -308,7 +364,7 @@ func DecryptM01Sig(raw []byte) ([]AppCatalogItem, string, error) {
 		}
 		return items[i].ID < items[j].ID
 	})
-	return items, ver, nil
+	return items, domainsFull, ver, nil
 }
 
 // RefreshAppCatalogFromModem pulls the live m01_sig.bin from the connected modem and refreshes the in-memory catalog.
@@ -329,7 +385,7 @@ func RefreshAppCatalogFromModem(m *ModemClient) map[string]interface{} {
 	if sigPath == "" || hexPart == "" {
 		res := GetFullAppCatalogMeta()
 		res["refresh_ok"] = false
-		res["refresh_msg"] = "当前光猫未发现 b01odmv3/m01_sig.bin，已使用内置 417 款参考库"
+		res["refresh_msg"] = "当前光猫未发现 b01odmv3/m01_sig.bin，已使用内置参考库"
 		return res
 	}
 	var hb strings.Builder
@@ -347,17 +403,277 @@ func RefreshAppCatalogFromModem(m *ModemClient) map[string]interface{} {
 		res["refresh_msg"] = "特征库十六进制解码失败（已回退内置库）: " + err.Error()
 		return res
 	}
-	items, ver, err := DecryptM01Sig(raw)
+	items, domMap, ver, err := DecryptM01SigDetailed(raw)
 	if err != nil {
 		res := GetFullAppCatalogMeta()
 		res["refresh_ok"] = false
 		res["refresh_msg"] = "光猫特征库解密失败（已回退内置库）: " + err.Error()
 		return res
 	}
-	setFullAppCatalog(items, "modem_live", ver)
+	setFullAppCatalog(items, domMap, "modem_live", ver)
 	res := GetFullAppCatalogMeta()
 	res["refresh_ok"] = true
 	res["sig_path"] = sigPath
-	res["refresh_msg"] = fmt.Sprintf("已从当前光猫实时解密同步 %d 款应用特征（版本 %s）", len(items), ver)
+	res["refresh_msg"] = fmt.Sprintf("已从当前光猫实时解密同步 %d 款应用 / %v 个域名特征（版本 %s）", len(items), res["total_domains"], ver)
 	return res
+}
+
+type RuleExportReq struct {
+	Format            string   `json:"format"` // "opengfw" | "oaf" | "adguard" | "domains"
+	Categories        []string `json:"categories"`
+	AppIDs            []int    `json:"app_ids"`
+	StartID           int      `json:"start_id"`
+	OpenGFWAction     string   `json:"opengfw_action"` // "allow" | "block"
+	IncludeProbeBlock bool     `json:"include_probe_block"`
+}
+
+var categorySlugMap = map[string]string{
+	"短视频":  "short-video",
+	"视频直播": "video-live",
+	"社交通讯": "im-social",
+	"游戏":   "gaming",
+	"音乐音频": "music-audio",
+	"电商生活": "ecommerce-life",
+	"出行生活": "travel-life",
+	"资讯搜索": "news-search",
+	"学习办公": "edu-office",
+	"工具安全": "tools-sec",
+	"金融理财": "finance",
+	"基础协议": "base-proto",
+	"其他应用": "other-apps",
+}
+
+func cleanOAFName(name string, aid int) string {
+	var b strings.Builder
+	prevUnder := false
+	for _, r := range strings.TrimSpace(name) {
+		switch r {
+		case ' ', '\t', '\r', '\n', ':', '[', ']', ';', ',':
+			if !prevUnder {
+				b.WriteByte('_')
+				prevUnder = true
+			}
+		default:
+			b.WriteRune(r)
+			prevUnder = false
+		}
+	}
+	s := strings.Trim(b.String(), "_")
+	if s == "" {
+		return fmt.Sprintf("App_%d", aid)
+	}
+	return s
+}
+
+// ExportAppRules converts the active (embedded or modem-synced) app catalog into OpenGFW / OAF / AdGuard / plain domain formats.
+func ExportAppRules(req RuleExportReq) map[string]interface{} {
+	format := strings.ToLower(strings.TrimSpace(req.Format))
+	if format == "" {
+		format = "opengfw"
+	}
+	switch format {
+	case "opengfw", "oaf", "adguard", "domains":
+	default:
+		return map[string]interface{}{"ok": false, "error": "不支持的导出格式: " + format}
+	}
+
+	startID := req.StartID
+	if startID <= 0 {
+		startID = 9001
+	}
+	ogfwAct := strings.ToLower(strings.TrimSpace(req.OpenGFWAction))
+	if ogfwAct != "block" {
+		ogfwAct = "allow"
+	}
+
+	catFilter := map[string]bool{}
+	for _, c := range req.Categories {
+		c = strings.TrimSpace(c)
+		if c != "" {
+			catFilter[c] = true
+		}
+	}
+	idFilter := map[int]bool{}
+	for _, id := range req.AppIDs {
+		if id > 0 {
+			idFilter[id] = true
+		}
+	}
+
+	catalogMu.RLock()
+	items := make([]AppCatalogItem, len(fullAppCatalog))
+	copy(items, fullAppCatalog)
+	domSnapshot := make(map[int][]string, len(fullAppDomains))
+	for k, v := range fullAppDomains {
+		cp := make([]string, len(v))
+		copy(cp, v)
+		domSnapshot[k] = cp
+	}
+	src := catalogSource
+	ver := catalogVersion
+	catalogMu.RUnlock()
+
+	type selApp struct {
+		item    AppCatalogItem
+		domains []string
+	}
+	var selected []selApp
+	uniqDomains := map[string]bool{}
+	for _, it := range items {
+		if len(catFilter) > 0 && !catFilter[it.Category] {
+			continue
+		}
+		if len(idFilter) > 0 && !idFilter[it.ID] {
+			continue
+		}
+		doms := domSnapshot[it.ID]
+		if len(doms) == 0 {
+			continue
+		}
+		selected = append(selected, selApp{item: it, domains: doms})
+		for _, d := range doms {
+			uniqDomains[d] = true
+		}
+	}
+	sort.Slice(selected, func(i, j int) bool {
+		return selected[i].item.ID < selected[j].item.ID
+	})
+
+	var sb strings.Builder
+	ruleCount := 0
+	filename := "modem_dpi_rules.txt"
+	mime := "text/plain;charset=utf-8"
+
+	switch format {
+	case "oaf":
+		filename = "oaf_feature_telecom_appendix.cfg"
+		sb.WriteString("#format v3.0\n")
+		sb.WriteString(fmt.Sprintf("# Generated by luci-app-modem-probe (source=%s, ver=%s, apps=%d, domains=%d)\n", src, ver, len(selected), len(uniqDomains)))
+		sb.WriteString("#class telecom_dpi 9 电信DPI迁移\n")
+		curID := startID
+		for _, a := range selected {
+			parts := make([]string, 0, len(a.domains))
+			for _, d := range a.domains {
+				parts = append(parts, fmt.Sprintf("tcp;;;%s;;", d))
+			}
+			sb.WriteString(fmt.Sprintf("%d %s:[%s]\n", curID, cleanOAFName(a.item.Name, a.item.ID), strings.Join(parts, ",")))
+			curID++
+			ruleCount++
+		}
+
+	case "opengfw":
+		filename = "opengfw_telecom_rules.yaml"
+		mime = "text/yaml;charset=utf-8"
+		sb.WriteString(fmt.Sprintf("# Generated by luci-app-modem-probe (source=%s, ver=%s, apps=%d, domains=%d)\n", src, ver, len(selected), len(uniqDomains)))
+		sb.WriteString(fmt.Sprintf("# Mode: %s (tls?.req?.sni bucketed for OpenGFW /etc/opengfw/rules.yaml)\n\n", ogfwAct))
+
+		byCat := map[string]map[string]bool{}
+		for _, a := range selected {
+			m := byCat[a.item.Category]
+			if m == nil {
+				m = map[string]bool{}
+				byCat[a.item.Category] = m
+			}
+			for _, d := range a.domains {
+				m[d] = true
+			}
+		}
+		var cats []string
+		for c := range byCat {
+			cats = append(cats, c)
+		}
+		sort.Strings(cats)
+
+		const chunkSize = 25
+		for _, c := range cats {
+			var doms []string
+			for d := range byCat[c] {
+				doms = append(doms, d)
+			}
+			sort.Strings(doms)
+			slug := categorySlugMap[c]
+			if slug == "" {
+				slug = "custom"
+			}
+			for i := 0; i < len(doms); i += chunkSize {
+				end := i + chunkSize
+				if end > len(doms) {
+					end = len(doms)
+				}
+				chunk := doms[i:end]
+				escaped := make([]string, 0, len(chunk))
+				for _, d := range chunk {
+					escaped = append(escaped, strings.ReplaceAll(d, ".", "\\\\."))
+				}
+				suffix := ""
+				if len(doms) > chunkSize {
+					suffix = fmt.Sprintf("-p%d", i/chunkSize+1)
+				}
+				sb.WriteString(fmt.Sprintf("# %s (%d domains)\n", c, len(chunk)))
+				sb.WriteString(fmt.Sprintf("- name: audit-telecom-%s%s\n", slug, suffix))
+				sb.WriteString(fmt.Sprintf("  action: %s\n", ogfwAct))
+				sb.WriteString("  log: true\n")
+				sb.WriteString(fmt.Sprintf("  expr: tls != nil && string(tls?.req?.sni) matches \"(?i)(^|\\\\.)(%s)$\"\n\n", strings.Join(escaped, "|")))
+				ruleCount++
+			}
+		}
+		if req.IncludeProbeBlock {
+			sb.WriteString("# Optional: block stock telecom DPI & SafeCat probe C2 endpoints\n")
+			sb.WriteString("- name: block-telecom-probe-c2\n")
+			sb.WriteString("  action: block\n")
+			sb.WriteString("  log: true\n")
+			sb.WriteString("  expr: (tls != nil && string(tls?.req?.sni) matches \"(?i)(^|\\\\.)(189cube\\\\.com|189smarthome\\\\.com|securitycat\\\\.damddos\\\\.com)$\") || (http != nil && string(http?.req?.headers?.host) matches \"(?i)(^|\\\\.)(189cube\\\\.com|189smarthome\\\\.com|securitycat\\\\.damddos\\\\.com)(:\\\\d+)?$\")\n")
+			ruleCount++
+		}
+
+	case "adguard":
+		filename = "adguard_telecom_rules.txt"
+		sb.WriteString(fmt.Sprintf("! Generated by luci-app-modem-probe (source=%s, ver=%s, apps=%d, domains=%d)\n", src, ver, len(selected), len(uniqDomains)))
+		for _, a := range selected {
+			sb.WriteString(fmt.Sprintf("! [%s] %s (AppID=%d)\n", a.item.Category, a.item.Name, a.item.ID))
+			for _, d := range a.domains {
+				sb.WriteString(fmt.Sprintf("||%s^\n", d))
+				ruleCount++
+			}
+		}
+		if req.IncludeProbeBlock {
+			sb.WriteString("! Stock telecom DPI / SafeCat probe C2 endpoints\n")
+			for _, d := range probeBlockList {
+				if net.ParseIP(d) == nil {
+					sb.WriteString(fmt.Sprintf("||%s^\n", d))
+					ruleCount++
+				}
+			}
+		}
+
+	case "domains":
+		filename = "telecom_dpi_domains.txt"
+		var all []string
+		for d := range uniqDomains {
+			all = append(all, d)
+		}
+		sort.Strings(all)
+		for _, d := range all {
+			sb.WriteString(d + "\n")
+			ruleCount++
+		}
+	}
+
+	notice := ""
+	if src != "modem_live" {
+		notice = "当前使用的是内置精简参考样本（每款最多 2 条示例域名）；点击「从光猫实时同步」后可导出你光猫本地 m01_sig.bin 的全部域名规则。"
+	}
+	return map[string]interface{}{
+		"ok":           true,
+		"format":       format,
+		"filename":     filename,
+		"mime":         mime,
+		"source":       src,
+		"version":      ver,
+		"app_count":    len(selected),
+		"domain_count": len(uniqDomains),
+		"rule_count":   ruleCount,
+		"notice":       notice,
+		"content":      sb.String(),
+	}
 }
