@@ -540,6 +540,33 @@ func runDaemon() {
 		})
 	})
 
+	mux.HandleFunc("/api/config/allow_ingest", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Zones []string `json:"zones"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		cfg := LoadAppConfig()
+		res, err := AllowIngestFirewallZones(cfg.ModemHost, resolveIngestHostPort(cfg), req.Zones)
+		caps := modem.ProbeCapabilities()
+		if err != nil {
+			if res == nil {
+				res = map[string]interface{}{"ok": false}
+			}
+			res["ok"] = false
+			res["error"] = err.Error()
+			res["caps"] = caps
+			res["config"] = cfg.Redacted()
+			writeJSON(w, 200, res)
+			return
+		}
+		res["caps"] = caps
+		res["config"] = cfg.Redacted()
+		writeJSON(w, 200, res)
+	})
+
 	// 7. Broadband DNS hijack self-check
 	mux.HandleFunc("/api/dns/check", func(w http.ResponseWriter, r *http.Request) {
 		domain := r.URL.Query().Get("domain")
@@ -893,6 +920,8 @@ func runAPI(args []string) {
 		out, err = callLocal("POST", "/api/config/save", []byte(arg1))
 	case "cfg_test":
 		out, err = callLocal("POST", "/api/config/test", nil)
+	case "cfg_allow_ingest":
+		out, err = callLocal("POST", "/api/config/allow_ingest", []byte(arg1))
 	case "dns_check":
 		out, err = callLocal("GET", "/api/dns/check?domain="+url.QueryEscape(arg1), nil)
 	case "clear_logs":

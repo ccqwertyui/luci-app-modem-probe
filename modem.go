@@ -15,6 +15,21 @@ import (
 	"time"
 )
 
+type ReporterStatInfo struct {
+	Target         string `json:"target,omitempty"`
+	HTTPTimeout    int    `json:"http_timeout,omitempty"`
+	MaxRetries     int    `json:"max_retries,omitempty"`
+	Enqueued       int64  `json:"enqueued"`
+	Dropped        int64  `json:"dropped"`
+	SentOK         int64  `json:"sent_ok"`
+	SentErr        int64  `json:"sent_err"`
+	Retried        int64  `json:"retried"`
+	QueueLen       int64  `json:"queue_len"`
+	ConsecutiveErr int64  `json:"consecutive_err"`
+	LastErr        string `json:"last_err,omitempty"`
+	LastErrAt      int64  `json:"last_err_at,omitempty"`
+}
+
 type ModemMetrics struct {
 	UpdatedAt     int64    `json:"updated_at"`
 	Online        bool     `json:"online"`
@@ -40,9 +55,10 @@ type ModemMetrics struct {
 	ProbePID          string   `json:"probe_pid"`
 	RoguePlugins      []string `json:"rogue_plugins"`
 	ProbeLogTail      string   `json:"probe_log_tail,omitempty"`
-	DnsCheatEnable    int      `json:"dnscheat_enable"`
-	UrlRedirEnable    int      `json:"url_redir_enable"`
-	DnsCheatExpiresIn int64    `json:"dnscheat_expires_in_sec"`
+	DnsCheatEnable    int               `json:"dnscheat_enable"`
+	UrlRedirEnable    int               `json:"url_redir_enable"`
+	DnsCheatExpiresIn int64             `json:"dnscheat_expires_in_sec"`
+	ReporterStat      *ReporterStatInfo `json:"reporter_stat,omitempty"`
 }
 
 type TrendPoint struct {
@@ -253,6 +269,7 @@ func (m *ModemClient) PollMetrics() ModemMetrics {
 		"echo '@@EBT_P@@'; ebtables -L PREROUTING --Lc 2>/dev/null",
 		"echo '@@DC@@'; " + kcoreReadDnsCheatShell + "; echo ''",
 		"echo '@@UR@@'; cat /proc/urlRedir_enable 2>/dev/null || echo 0",
+		"echo '@@RSTAT@@'; ps 2>/dev/null | grep -v grep | grep -q /tmp/my_b01/m01-b01-inner && lxc-attach -P /opt/upt/framework -n saf -- /tmp/my_b01/CLI_client -T /tmp/my_b01/tmp '{\"subtype\":\"my_reporter\",\"action\":\"read\"}' 2>/dev/null || true",
 	}, "; ")
 
 	out, err := m.execTelnet(cmd, 10*time.Second)
@@ -406,6 +423,7 @@ func (m *ModemClient) PollMetrics() ModemMetrics {
 	if res.UrlRedirEnable < 0 {
 		res.UrlRedirEnable = 0
 	}
+	res.ReporterStat = parseReporterStatJSON(sec["RSTAT"])
 
 	m.stateMu.Lock()
 	if m.dnscheatExpAt > 0 {
@@ -466,6 +484,54 @@ func nonEmptyLines(s string) []string {
 		}
 	}
 	return out
+}
+
+func parseReporterStatJSON(raw string) *ReporterStatInfo {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	start := strings.Index(raw, "{")
+	end := strings.LastIndex(raw, "}")
+	if start < 0 || end <= start {
+		return nil
+	}
+	var payload struct {
+		Target      string `json:"target"`
+		HTTPTimeout int    `json:"http_timeout"`
+		MaxRetries  int    `json:"max_retries"`
+		Stat        struct {
+			Enqueued       int64  `json:"enqueued"`
+			Dropped        int64  `json:"dropped"`
+			SentOK         int64  `json:"sent_ok"`
+			SentErr        int64  `json:"sent_err"`
+			Retried        int64  `json:"retried"`
+			QueueLen       int64  `json:"queue_len"`
+			ConsecutiveErr int64  `json:"consecutive_err"`
+			LastErr        string `json:"last_err"`
+			LastErrAt      int64  `json:"last_err_at"`
+		} `json:"stat"`
+	}
+	if err := json.Unmarshal([]byte(raw[start:end+1]), &payload); err != nil {
+		return nil
+	}
+	if payload.Target == "" && payload.Stat.Enqueued == 0 && payload.Stat.SentOK == 0 && payload.Stat.SentErr == 0 && payload.Stat.LastErr == "" {
+		return nil
+	}
+	return &ReporterStatInfo{
+		Target:         payload.Target,
+		HTTPTimeout:    payload.HTTPTimeout,
+		MaxRetries:     payload.MaxRetries,
+		Enqueued:       payload.Stat.Enqueued,
+		Dropped:        payload.Stat.Dropped,
+		SentOK:         payload.Stat.SentOK,
+		SentErr:        payload.Stat.SentErr,
+		Retried:        payload.Stat.Retried,
+		QueueLen:       payload.Stat.QueueLen,
+		ConsecutiveErr: payload.Stat.ConsecutiveErr,
+		LastErr:        payload.Stat.LastErr,
+		LastErrAt:      payload.Stat.LastErrAt,
+	}
 }
 
 var reEbtCounter = regexp.MustCompile(`pcnt\s*=\s*(\d+)\s*--\s*bcnt\s*=\s*(\d+)`)

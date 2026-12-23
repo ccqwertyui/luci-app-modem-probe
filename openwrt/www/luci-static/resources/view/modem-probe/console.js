@@ -1549,9 +1549,30 @@ return view.extend({
 		var self = this;
 		var st = this.lastStatus || {};
 		var m = st.metrics || {};
+		var rs = m.reporter_stat || null;
+		var caps = this.lastCaps || {};
 		var sum = st.summary || {};
 		var cnts = sum.counts || {};
 		var t = st.toggles || { enable_http: true, enable_https: true, enable_dns: true, enable_quic: true, enable_osinfo: true, enable_tuple: true };
+
+		var reporterAlert = '';
+		if (m.probe_running && rs) {
+			var hasErr = !!(rs.last_err && rs.last_err !== '') || (rs.sent_err || 0) > 0 || ((rs.enqueued || 0) > 0 && (rs.sent_ok || 0) === 0);
+			var siblings = caps.sibling_vlans || [];
+			var unallowedSibs = siblings.filter(function (sv) { return sv.firewall_zone && !sv.rule_allowed; });
+			var sibHint = '';
+			if (unallowedSibs.length > 0) {
+				sibHint = ' · 检测到同物理口 VLAN 子接口（' + unallowedSibs.map(function (sv) { return sv.device + '/' + sv.firewall_zone; }).join(', ') + '）尚未放行回连端口，单线复用场景下可能触发 TCP RST，请前往「连接设置」一键放行。';
+			}
+			var statSummary = '光猫侧上报统计：已采集 ' + (rs.enqueued || 0) + ' · 成功 ' + (rs.sent_ok || 0) + ' · 重试 ' + (rs.retried || 0) + ' · 失败 ' + (rs.sent_err || 0) + ' · 待发队列 ' + (rs.queue_len || 0);
+			if (hasErr) {
+				reporterAlert = E('div', { 'class': 'mp-note', style: 'margin-top:8px;margin-bottom:0;border-left:3px solid #dc2626;color:#dc2626;' },
+					'光猫 → 软路由回传异常：' + (rs.last_err ? ('最近错误 [' + rs.last_err + '] · ') : '') + statSummary + sibHint);
+			} else if ((rs.enqueued || 0) > 0 || (rs.sent_ok || 0) > 0) {
+				reporterAlert = E('div', { 'class': 'mp-note', style: 'margin-top:8px;margin-bottom:0;' },
+					statSummary + (rs.target ? (' · 目标 ' + rs.target) : ''));
+			}
+		}
 
 		var ctlCard = E('div', { 'class': 'mp-card' }, [
 			E('div', { 'class': 'mp-row', style: 'justify-content:space-between;' }, [
@@ -1622,7 +1643,8 @@ return view.extend({
 						});
 					})
 				}, '应用开关')]
-			))
+			)),
+			reporterAlert
 		]);
 
 		var subs = [
@@ -3563,10 +3585,22 @@ return view.extend({
 							if (r && r.caps) self.lastCaps = r.caps;
 							if (r && r.config) self.lastConfig = r.config;
 							var ok = r && r.ok;
+							var reachTxt = '不可达';
+							if (r && r.caps) {
+								var pok = r.caps.ingest_probe_ok || 0;
+								var ptot = r.caps.ingest_probe_total || 3;
+								if (r.caps.ingest_reach_ok) {
+									reachTxt = '可达 (' + pok + '/' + ptot + ')';
+								} else if (pok > 0) {
+									reachTxt = '不稳定 (' + pok + '/' + ptot + '，疑似 VLAN RST)';
+								} else {
+									reachTxt = '不可达 (0/' + ptot + ')';
+								}
+							}
 							ui.addNotification(null, E('p', ok
-								? ('体检通过：' + (r.caps.model_name || 'ZTE') + ' / ' + (r.caps.arch || '-') + '，回连通道 ' + (r.caps.ingest_reach_ok ? '可达' : '不可达'))
+								? ('体检通过：' + (r.caps.model_name || 'ZTE') + ' / ' + (r.caps.arch || '-') + '，回连通道 ' + reachTxt)
 								: ('连通性体检失败：' + ((r && r.caps && r.caps.error) || (r && r.error) || '光猫不可达'))),
-								ok ? 'info' : 'danger');
+								ok ? (r.caps && r.caps.ingest_reach_ok ? 'info' : 'warning') : 'danger');
 							return self.refreshAdmin();
 						}).catch(function (e) {
 							self.cfgBusy = false;
@@ -3581,6 +3615,86 @@ return view.extend({
 				'（权限 0600，仅本机可读）· 当前生效回连地址：' + (cfg.resolved_ingest || '-') +
 				'（安全隔离：光猫侧 9900 端口仅允许 /api/ingest 与 /bundle/*，绝不暴露管理接口）。')
 		]);
+
+		var probeOK = caps.ingest_probe_ok || 0;
+		var probeTotal = caps.ingest_probe_total || 3;
+		var reachBadge;
+		if (caps.ingest_reach_ok) {
+			reachBadge = badge('回连可达 (' + probeOK + '/' + probeTotal + ' · ' + (cfg.resolved_ingest || '-') + ')', 'ok');
+		} else if (probeOK > 0) {
+			reachBadge = badge('回连不稳定 (' + probeOK + '/' + probeTotal + '，疑似单线复用 VLAN RST)', 'warn');
+		} else {
+			reachBadge = badge('回连不可达 (0/' + probeTotal + ')，请放行 9900/TCP', 'warn');
+		}
+
+		var siblings = caps.sibling_vlans || [];
+		var missingZones = [];
+		if (caps.modem_route_zone && !caps.modem_route_allowed) {
+			missingZones.push(caps.modem_route_zone);
+		}
+		siblings.forEach(function (sv) {
+			if (sv.firewall_zone && !sv.rule_allowed && missingZones.indexOf(sv.firewall_zone) === -1) {
+				missingZones.push(sv.firewall_zone);
+			}
+		});
+		var allZones = [];
+		if (caps.modem_route_zone) allZones.push(caps.modem_route_zone);
+		siblings.forEach(function (sv) {
+			if (sv.firewall_zone && allZones.indexOf(sv.firewall_zone) === -1) allZones.push(sv.firewall_zone);
+		});
+
+		var vlanBanner = '';
+		if (siblings.length > 0 || (!caps.ingest_reach_ok && caps.online)) {
+			var sibDesc = siblings.length > 0
+				? ('检测到同物理口 (' + (caps.modem_route_dev || '-') + ') 存在单线复用 VLAN 子接口：' +
+					siblings.map(function (sv) {
+						return sv.device + ' (VLAN ' + sv.vlan_id +
+							(sv.logical_iface ? (', 接口 ' + sv.logical_iface) : '') +
+							(sv.firewall_zone ? (', 防火墙区域 ' + sv.firewall_zone + (sv.rule_allowed ? ' [已放行]' : ' [未放行]')) : ', 未绑定防火墙区域') + ')';
+					}).join('；') + '。单线复用（如 IPTV VLAN）场景下，光猫发往软路由的 TCP SYN 可能带 VLAN 标签副本进入 IPTV 区域被 REJECT/RST，导致回连时断时续或无数据，需在对应区域也放行 ' + (cfg.modem_host || '192.168.1.1') + ' → ' + (cfg.resolved_ingest || '软路由:9900') + '/TCP。')
+				: ('回连体检未通过：请确认软路由防火墙已允许 ' + (cfg.modem_host || '192.168.1.1') + ' 访问 ' + (cfg.resolved_ingest || '软路由:9900') + '/TCP。');
+
+			var targetZones = missingZones.length > 0 ? missingZones : allZones;
+			vlanBanner = E('div', {
+				'class': 'mp-note',
+				style: 'margin-bottom:10px;border-left:3px solid ' + (missingZones.length > 0 || !caps.ingest_reach_ok ? '#d97706' : '#16a34a') + ';'
+			}, [
+				E('div', {}, sibDesc),
+				caps.ingest_reach_detail ? E('div', { 'class': 'mp-mono', style: 'margin-top:4px;font-size:12px;color:#dc2626;' }, '光猫侧原始回连输出：' + caps.ingest_reach_detail) : '',
+				targetZones.length > 0 ? E('div', { 'class': 'mp-row', style: 'margin-top:6px;margin-bottom:0;' }, [
+					E('button', {
+						'class': 'cbi-button cbi-button-apply',
+						disabled: self.cfgBusy ? 'disabled' : null,
+						'click': function () {
+							if (self.cfgBusy) return;
+							var msg = '将在 OpenWrt 防火墙（UCI）为以下区域添加精确定向放行规则并重载防火墙：\n' +
+								'区域：' + targetZones.join(', ') + '\n' +
+								'源 IP：' + (cfg.modem_host || '192.168.1.1') + '\n' +
+								'目标：' + (cfg.resolved_ingest || '软路由:9900') + ' (TCP)\n\n' +
+								'该规则仅允许光猫 IP 访问本地 9900 采集口，不对外网开放。确认写入？';
+							if (!window.confirm(msg)) return;
+							self.cfgBusy = true;
+							self.rerenderTabBody();
+							callApi('cfg_allow_ingest', { zones: targetZones }).then(function (r) {
+								self.cfgBusy = false;
+								if (r && r.caps) self.lastCaps = r.caps;
+								if (r && r.config) self.lastConfig = r.config;
+								if (r && r.ok) {
+									ui.addNotification(null, E('p', '已为区域 [' + (r.zones || targetZones).join(', ') + '] 写入放行规则并重载防火墙，当前回连状态：' + (r.caps && r.caps.ingest_reach_ok ? '可达' : '仍不可达，请检查原始输出')), r.caps && r.caps.ingest_reach_ok ? 'info' : 'warning');
+								} else {
+									ui.addNotification(null, E('p', '写入防火墙规则失败：' + ((r && r.error) || '未知错误')), 'danger');
+								}
+								self.rerenderTabBody();
+							}).catch(function (e) {
+								self.cfgBusy = false;
+								ui.addNotification(null, E('p', '请求异常：' + e.message), 'danger');
+								self.rerenderTabBody();
+							});
+						}
+					}, missingZones.length > 0 ? ('一键放行 9900/TCP (' + missingZones.join(' + ') + ')') : ('重新应用放行规则 (' + allZones.join(' + ') + ')'))
+				]) : ''
+			]);
+		}
 
 		var capsCard = E('div', { 'class': 'mp-card' }, [
 			E('h4', {}, '光猫架构与能力兼容矩阵（只读实时体检）'),
@@ -3598,11 +3712,13 @@ return view.extend({
 						E('td', {}, badge(wanModeLabel, wanModeTone)),
 						E('th', {}, '光猫 → 软路由回连'),
 						E('td', {}, [
-							caps.ingest_reach_ok ? badge('回连可达 (' + (cfg.resolved_ingest || '-') + ')', 'ok') : badge('回连不可达，请放行软路由管理口 9900/TCP', 'warn')
+							reachBadge,
+							(!vlanBanner && caps.ingest_reach_detail) ? E('div', { 'class': 'mp-mono', style: 'margin-top:4px;font-size:11px;color:#dc2626;' }, caps.ingest_reach_detail) : ''
 						])
 					])
 				])
 			]),
+			vlanBanner,
 			E('table', { 'class': 'mp-table' }, [
 				E('thead', {}, E('tr', {}, [
 					E('th', {}, '内核 / 控制能力'),

@@ -19,7 +19,7 @@ OpenWrt / iStoreOS 软路由用的中兴光猫 LuCI 控制面板，通过 Telnet
 | **1. 光猫开启 Telnet（23 端口）** | 中兴光猫默认关闭 Telnet，需先通过超密或社区开 Telnet 工具（如 `zteOnu`、`zte_factroymode`）开启。<br>连上面板后可在 **LAN 与安全** 里点击 **一键固化永久 Telnet** 写入闪存，避免重启光猫后失效。 |
 | **2. 光猫 IP 与 Telnet 账号密码** | - **光猫管理 IP**：一般为 `192.168.1.1`<br>- **Telnet 端口**：一般为 `23`<br>- **Telnet 用户名**：一般为 `root`<br>- **Telnet 密码**：固化常见 `Zte521`，临时开启按工具提示密码 |
 | **3. 软路由打通光猫网段** | 软路由接光猫的物理口需配一个同网段静态 IP（如 `192.168.1.254/24`，网关留空，防火墙归入 `wan` 区域），保证路由表可达光猫 IP。 |
-| **4. 放行 TCP 9900（仅 DPI 需要）** | 如需使用 DPI 流量观测，需在软路由防火墙允许光猫 IP 访问路由器 TCP `9900` 端口；不用 DPI 可跳过。 |
+| **4. 放行 TCP 9900（仅 DPI 需要）** | 如需使用 DPI 流量观测，需在软路由防火墙允许光猫 IP 访问路由器 TCP `9900` 端口；不用 DPI 可跳过。<br>**单线复用（含 IPTV VLAN）注意**：若同一物理口同时承载上网与 IPTV VLAN 子接口（如 `eth1` + `eth1.85`），光猫发往 `9900` 的 TCP 帧可能同时带 VLAN 标签副本进入 IPTV 区域被 REJECT/RST 导致无数据。请在「连接设置」点击一键放行，或手动在 `wan` 与 IPTV 防火墙区域同时放行 `光猫 IP → 软路由 IP:9900/TCP`。 |
 
 ---
 
@@ -30,14 +30,41 @@ OpenWrt / iStoreOS 软路由用的中兴光猫 LuCI 控制面板，通过 Telnet
 - **`.run`（推荐）**：iStoreOS 可直接在商店「手动安装」拖入；SSH 安装：
 
   ```sh
-  sh /tmp/luci-app-modem-probe_1.1.0_x86_64.run
-  # 卸载：sh /tmp/luci-app-modem-probe_1.1.0_x86_64.run --uninstall
+  sh /tmp/luci-app-modem-probe_1.1.1_x86_64.run
+  # 卸载：sh /tmp/luci-app-modem-probe_1.1.1_x86_64.run --uninstall
   ```
 
-- **`.apk`（OpenWrt 25.12+ / apk 版系统）**：`apk add --allow-untrusted /tmp/luci-app-modem-probe_1.1.0_x86_64.apk`
-- **`.ipk`（传统 opkg 系统）**：`opkg install /tmp/luci-app-modem-probe_1.1.0_x86_64.ipk`
+- **`.apk`（OpenWrt 25.12+ / apk 版系统）**：`apk add --allow-untrusted /tmp/luci-app-modem-probe_1.1.1_x86_64.apk`
+- **`.ipk`（传统 opkg 系统）**：`opkg install /tmp/luci-app-modem-probe_1.1.1_x86_64.ipk`
 
 装完刷新浏览器，打开 **服务 → 光猫控制面板 → 连接设置**，填入光猫 IP、Telnet 端口和账号密码保存连接即可（回连监听地址可留空，由软路由自动探测；配置保存在 `/etc/modem-probe/config.json`，权限 `0600`）。
+
+### 单线复用（IPTV VLAN）防火墙放行示例
+
+若软路由与光猫之间使用单线复用（例如 `eth1` 走 untagged PPPoE/管理，`eth1.85` 走 IPTV 且归属独立防火墙区域 `Iptv`），面板会在「连接设置」自动检测同物理口 VLAN 子接口并提供一键放行按钮；也可以手动在 OpenWrt 上执行：
+
+```sh
+uci set firewall.mp_ingest_wan=rule
+uci set firewall.mp_ingest_wan.name='Allow-Modem-Probe-9900 (wan)'
+uci set firewall.mp_ingest_wan.src='wan'
+uci set firewall.mp_ingest_wan.src_ip='192.168.1.1'
+uci set firewall.mp_ingest_wan.dest_ip='192.168.1.254'
+uci set firewall.mp_ingest_wan.proto='tcp'
+uci set firewall.mp_ingest_wan.dest_port='9900'
+uci set firewall.mp_ingest_wan.target='ACCEPT'
+
+uci set firewall.mp_ingest_iptv=rule
+uci set firewall.mp_ingest_iptv.name='Allow-Modem-Probe-9900 (Iptv)'
+uci set firewall.mp_ingest_iptv.src='Iptv'
+uci set firewall.mp_ingest_iptv.src_ip='192.168.1.1'
+uci set firewall.mp_ingest_iptv.dest_ip='192.168.1.254'
+uci set firewall.mp_ingest_iptv.proto='tcp'
+uci set firewall.mp_ingest_iptv.dest_port='9900'
+uci set firewall.mp_ingest_iptv.target='ACCEPT'
+
+uci commit firewall
+/etc/init.d/firewall reload
+```
 
 ---
 

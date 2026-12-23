@@ -9552,6 +9552,8 @@ local M = {
     target = "http://192.168.1.254:9900/api/ingest",
     flush_period = 3,
     osinfo_period = 15,
+    http_timeout = 4,
+    max_retries = 2,
     max_batch = 80,
     max_queue = 400,
 
@@ -9564,12 +9566,19 @@ local M = {
     enable_tuple = true,
 
     queue = {},
+    pending_batch = nil,
+    pending_retries = 0,
+    backoff_until = 0,
     stat = {
         enqueued = 0,
         dropped = 0,
         sent_ok = 0,
         sent_err = 0,
+        retried = 0,
+        queue_len = 0,
+        consecutive_err = 0,
         last_err = "",
+        last_err_at = 0,
         by_kind = {http = 0, https = 0, dns = 0, httpdns = 0, quic = 0, imei = 0, tuple = 0, osinfo = 0},
     },
 }
@@ -9621,27 +9630,65 @@ end
 
 local function is_private_url(u)
     if type(u) ~= "string" then return false end
-    return u:match("^http://192%.168%.%d+%.%d+:%d+/") ~= nil
+    if u:match("^http://192%.168%.%d+%.%d+:%d+/") ~= nil
         or u:match("^http://10%.%d+%.%d+%.%d+:%d+/") ~= nil
-        or u:match("^http://127%.0%.0%.1:%d+/") ~= nil
+        or u:match("^http://127%.0%.0%.1:%d+/") ~= nil then
+        return true
+    end
+    local b2 = u:match("^http://172%.(%d+)%.%d+%.%d+:%d+/")
+    if b2 then
+        local n = tonumber(b2)
+        if n and n >= 16 and n <= 31 then return true end
+    end
+    return false
 end
 
-local function flush_queue()
-    if #M.queue == 0 then return end
-    if not is_private_url(M.target) then return end
+local function update_queue_len()
+    M.stat.queue_len = #M.queue + (M.pending_batch and #M.pending_batch or 0)
+end
 
-    local batch = {}
-    local n = math.min(#M.queue, M.max_batch)
-    for i = 1, n do
-        batch[i] = table.remove(M.queue, 1)
+local function flush_queue(force)
+    local now = os.time()
+    if not force and now < (M.backoff_until or 0) then
+        update_queue_len()
+        return
+    end
+    if not M.pending_batch and #M.queue == 0 then
+        update_queue_len()
+        return
+    end
+    if not is_private_url(M.target) then
+        M.stat.last_err = "target not private LAN URL"
+        M.stat.last_err_at = now
+        update_queue_len()
+        return
     end
 
-    local ok_enc, body = pcall(cjson.encode, {events = batch, stat = M.stat})
-    if not ok_enc or type(body) ~= "string" then return end
+    local batch = M.pending_batch
+    if not batch then
+        batch = {}
+        local n = math.min(#M.queue, M.max_batch)
+        for i = 1, n do
+            batch[i] = table.remove(M.queue, 1)
+        end
+        M.pending_retries = 0
+    end
+    update_queue_len()
 
-    http_cli.TIMEOUT = 1
+    local ok_enc, body = pcall(cjson.encode, {events = batch, stat = M.stat})
+    if not ok_enc or type(body) ~= "string" then
+        M.stat.sent_err = M.stat.sent_err + #batch
+        M.stat.last_err = "json encode: " .. tostring(body)
+        M.stat.last_err_at = now
+        M.pending_batch = nil
+        M.pending_retries = 0
+        update_queue_len()
+        return
+    end
+
+    http_cli.TIMEOUT = tonumber(M.http_timeout) or 4
     local resp = {}
-    local ok, code = pcall(function()
+    local ok, code, req_err = pcall(function()
         local r, c = http_cli.request{
             url = M.target,
             method = "POST",
@@ -9652,15 +9699,46 @@ local function flush_queue()
             source = ltn12.source.string(body),
             sink = ltn12.sink.table(resp),
         }
-        return r and c or nil, c
+        if r then
+            return c, nil
+        end
+        return nil, tostring(c or "request failed")
     end)
+
     if ok and tonumber(code) == 200 then
         M.stat.sent_ok = M.stat.sent_ok + #batch
         M.stat.last_err = ""
+        M.stat.consecutive_err = 0
+        M.pending_batch = nil
+        M.pending_retries = 0
+        M.backoff_until = 0
     else
-        M.stat.sent_err = M.stat.sent_err + #batch
-        M.stat.last_err = tostring(code)
+        local err_msg
+        if not ok then
+            err_msg = tostring(code)
+        elseif code ~= nil then
+            err_msg = "HTTP " .. tostring(code)
+        else
+            err_msg = tostring(req_err or "unknown socket error")
+        end
+        M.stat.last_err = err_msg
+        M.stat.last_err_at = now
+        M.stat.consecutive_err = (M.stat.consecutive_err or 0) + 1
+
+        local max_r = tonumber(M.max_retries) or 2
+        if M.pending_retries < max_r then
+            M.pending_batch = batch
+            M.pending_retries = M.pending_retries + 1
+            M.stat.retried = (M.stat.retried or 0) + #batch
+            M.backoff_until = now + math.min(15, 3 * M.pending_retries)
+        else
+            M.stat.sent_err = M.stat.sent_err + #batch
+            M.pending_batch = nil
+            M.pending_retries = 0
+            M.backoff_until = now + math.min(15, 3 * math.min(M.stat.consecutive_err, 5))
+        end
     end
+    update_queue_len()
 end
 
 local function extract_host(u)
@@ -10028,8 +10106,11 @@ local function push_osinfo_snapshot()
 end
 
 local function read_conf()
+    update_queue_len()
     return {
         target = M.target,
+        http_timeout = M.http_timeout,
+        max_retries = M.max_retries,
         enable_http = M.enable_http,
         enable_https = M.enable_https,
         enable_dns = M.enable_dns,
@@ -10041,7 +10122,16 @@ local function read_conf()
 end
 
 local function write_conf(t)
-    if type(t.target) == "string" and is_private_url(t.target) then M.target = t.target end
+    if type(t.target) == "string" and is_private_url(t.target) then
+        M.target = t.target
+        M.backoff_until = 0
+    end
+    if type(t.http_timeout) == "number" and t.http_timeout >= 1 and t.http_timeout <= 15 then
+        M.http_timeout = math.floor(t.http_timeout)
+    end
+    if type(t.max_retries) == "number" and t.max_retries >= 0 and t.max_retries <= 5 then
+        M.max_retries = math.floor(t.max_retries)
+    end
     if type(t.enable_http) == "boolean" then
         M.enable_http = t.enable_http
         pcall(kernel.set_engine, CENUM.ENGINE_TYPE_HFILTER, M.enable_http and 1 or 0)
@@ -10071,8 +10161,8 @@ end
 
 actor.action_set(M.subtype, "read", read_conf, "read reporter conf & stats")
 actor.action_set(M.subtype, "write", write_conf, "toggle sub-engines")
-actor.action_set(M.subtype, "stat", function() return M.stat end, "read stats")
-actor.action_set(M.subtype, "flush", function() flush_queue(); return M.stat end, "flush now")
+actor.action_set(M.subtype, "stat", function() update_queue_len(); return M.stat end, "read stats")
+actor.action_set(M.subtype, "flush", function() flush_queue(true); return M.stat end, "flush now")
 
 return M
 ]=], "@my_reporter.lua"))
