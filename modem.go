@@ -567,8 +567,8 @@ func (m *ModemClient) StartProbe() (map[string]interface{}, error) {
 			"killall -9 m01-b01-inner 2>/dev/null || true; "+
 			"for p in $(ps | grep /tmp/my_b01/m01-b01-inner | grep -v grep | awk \"{print \\$1}\"); do kill -9 $p 2>/dev/null; done; "+
 			"rm -rf /tmp/my_b01 && mkdir -p /tmp/my_b01/tmp /tmp/my_b01/data && "+
-			"wget -q -O /tmp/my_b01/init.lua %s && "+
-			"wget -q -O /tmp/my_b01/config %s && "+
+			"(wget -T 4 -O /tmp/my_b01/init.lua %s 2>&1 || (echo @@WGET_FAIL@@; false)) && "+
+			"(wget -T 4 -O /tmp/my_b01/config %s 2>&1 || (echo @@WGET_FAIL@@; false)) && "+
 			"ln -sf /opt/preinstall/b01odmv3/files/m01-b01-inner /tmp/my_b01/m01-b01-inner && "+
 			"ln -sf /opt/preinstall/b01odmv3/files/m01-b01-inner /tmp/my_b01/CLI_client && "+
 			"ln -sf /opt/preinstall/b01odmv3/files/m01_sig.bin /tmp/my_b01/data/m01_sig.bin && "+
@@ -579,15 +579,48 @@ func (m *ModemClient) StartProbe() (map[string]interface{}, error) {
 		initURL, cfgURL, m.ingestHost,
 	)
 
-	out, err := m.execTelnet(startScript, 20*time.Second)
+	out, err := m.execTelnet(startScript, 22*time.Second)
 	metrics := m.PollMetrics()
-	return map[string]interface{}{
-		"ok":            err == nil && metrics.ProbeRunning && metrics.KoLoaded,
+	ok := err == nil && metrics.ProbeRunning && metrics.KoLoaded
+	res := map[string]interface{}{
+		"ok":            ok,
 		"probe_running": metrics.ProbeRunning,
 		"ko_loaded":     metrics.KoLoaded,
 		"probe_pid":     metrics.ProbePID,
 		"output":        out,
-	}, err
+	}
+	if err == nil && !ok {
+		res["error"] = diagnoseProbeStartFailure(metrics, out, m.ingestHost)
+	}
+	return res, err
+}
+
+func diagnoseProbeStartFailure(metrics ModemMetrics, out, ingestHost string) string {
+	if !metrics.KoLoaded {
+		return "内核模块 m01-b01.ko 未加载（请确认光猫存在内置 b01odmv3 探针文件或查看启动输出）"
+	}
+	var wgetErrs []string
+	for _, line := range nonEmptyLines(out) {
+		low := strings.ToLower(line)
+		if strings.Contains(low, "wget:") ||
+			strings.Contains(low, "connection reset") ||
+			strings.Contains(low, "connection refused") ||
+			strings.Contains(low, "timed out") ||
+			strings.Contains(low, "can't connect") {
+			wgetErrs = append(wgetErrs, line)
+		}
+	}
+	if strings.Contains(out, "@@WGET_FAIL@@") || len(wgetErrs) > 0 {
+		detail := strings.Join(wgetErrs, " | ")
+		if len(detail) > 160 {
+			detail = detail[:160] + "..."
+		}
+		if detail != "" {
+			return fmt.Sprintf("光猫拉取回连脚本失败（%s），请前往「连接设置」检查 %s 回连或单线复用 VLAN 防火墙放行", detail, ingestHost)
+		}
+		return fmt.Sprintf("光猫无法从 %s 拉取探针脚本，请前往「连接设置」检查 9900/TCP 回连与单线复用 VLAN 防火墙放行", ingestHost)
+	}
+	return fmt.Sprintf("探针进程未能成功启动，请前往「连接设置」检查 %s 回连与防火墙规则，或在「原始 JSON 与诊断」查看日志", ingestHost)
 }
 
 func (m *ModemClient) StopProbe() (map[string]interface{}, error) {

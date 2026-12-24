@@ -123,3 +123,21 @@ func TestParseReporterStatJSON(t *testing.T) {
 		t.Fatalf("unexpected reporter stat: %+v", st)
 	}
 }
+
+func TestDiagnoseProbeStartFailure(t *testing.T) {
+	msg1 := diagnoseProbeStartFailure(ModemMetrics{KoLoaded: false, ProbeRunning: false}, "", "192.168.1.2:9900")
+	if !strings.Contains(msg1, "m01-b01.ko") {
+		t.Fatalf("expected ko load error, got %q", msg1)
+	}
+
+	outRST := "Connecting to 192.168.1.2:9900 (192.168.1.2:9900)\nwget: error getting response: Connection reset by peer\n@@WGET_FAIL@@\n"
+	msg2 := diagnoseProbeStartFailure(ModemMetrics{KoLoaded: true, ProbeRunning: false}, outRST, "192.168.1.2:9900")
+	if !strings.Contains(msg2, "Connection reset by peer") || !strings.Contains(msg2, "VLAN") {
+		t.Fatalf("expected wget RST + VLAN hint, got %q", msg2)
+	}
+
+	msg3 := diagnoseProbeStartFailure(ModemMetrics{KoLoaded: true, ProbeRunning: false}, "empty", "192.168.1.2:9900")
+	if !strings.Contains(msg3, "192.168.1.2:9900") {
+		t.Fatalf("expected generic fallback with ingestHost, got %q", msg3)
+	}
+}

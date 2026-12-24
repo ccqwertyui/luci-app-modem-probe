@@ -1592,8 +1592,8 @@ return view.extend({
 							self.rerenderTabBody();
 							return callApi(stopping ? 'stop' : 'start').then(function (r) {
 								ui.addNotification(null, E('p', stopping
-									? (r.ok ? '监测探针已停止并卸载驱动。' : ('停止异常: ' + (r.error || '')))
-									: (r.ok ? '光猫监测探针已启动。' : ('启动失败: ' + (r.error || '')))), r.ok ? 'info' : (stopping ? 'warning' : 'danger'));
+									? (r.ok ? '监测探针已停止并卸载驱动。' : ('停止异常: ' + (r.error || '探针或内核模块未能完全停止，请刷新状态核查')))
+									: (r.ok ? '光猫监测探针已启动。' : ('启动失败: ' + (r.error || '探针未启动，请前往「连接设置」检查 9900/TCP 回连与防火墙放行')))), r.ok ? 'info' : (stopping ? 'warning' : 'danger'));
 								return self.refreshStatusOnly(true);
 							}).then(function () {
 								self.probeBusy = false;
