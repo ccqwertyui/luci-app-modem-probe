@@ -105,7 +105,8 @@ func (m *ModemClient) setDnsCheatLocked(enable bool, ttlSeconds int) (map[string
 		}
 	}
 
-	baseURL := fmt.Sprintf("http://%s/bundle", m.ingestHost)
+	_, _, _, _, _, ingestHost := m.connParams()
+	baseURL := fmt.Sprintf("http://%s/bundle", ingestHost)
 	fetchBin := fmt.Sprintf(
 		"ARCH=$(uname -m 2>/dev/null); BIN=dnscheat-ctl-arm64; case \"$ARCH\" in arm*|armv*) BIN=dnscheat-ctl-arm;; esac; "+
 			"if [ ! -x /tmp/dnscheat-ctl ]; then (wget -q -O /tmp/dnscheat-ctl %s/$BIN || wget -q -O /tmp/dnscheat-ctl %s/dnscheat-ctl) && chmod +x /tmp/dnscheat-ctl; fi",
@@ -307,10 +308,11 @@ func (m *ModemClient) RunDnsCheatBridgeVerify(req DnsCheatVerifyReq) (rep DnsChe
 	}
 	targets := buildMatrixTargets(req)
 
+	modemHost, _, _, _, _, _ := m.connParams()
 	rep = DnsCheatVerifyReport{
 		Domain:     domain,
 		CheckedAt:  time.Now().Unix(),
-		ModemLANIP: m.host,
+		ModemLANIP: modemHost,
 		FlagBefore: -1,
 		FlagDuring: -1,
 		FlagAfter:  -1,
@@ -366,7 +368,7 @@ func (m *ModemClient) RunDnsCheatBridgeVerify(req DnsCheatVerifyReq) (rep DnsChe
 	for i, tgt := range targets {
 		b := beforeWave[i]
 		a := afterWave[i]
-		hijacked := containsIP(a.IPs, m.host)
+		hijacked := containsIP(a.IPs, modemHost)
 		row := MatrixCompareRow{
 			Resolver:  tgt.Label,
 			Proto:     tgt.Proto,
@@ -399,11 +401,11 @@ func (m *ModemClient) RunDnsCheatBridgeVerify(req DnsCheatVerifyReq) (rep DnsChe
 		rep.Verdict = "BRIDGE_PPPOE_HIJACK_CONFIRMED"
 		rep.Note = fmt.Sprintf(
 			"全矩阵实测实锤（硬件快转 %s）：共测试 %d 路直出 PPPoE 明文 UDP-53，命中劫持 %d/%d 路全部被光猫原地伪造指向 %s（TTL=3600）；同期 %d 路加密 DoH/DoT 对照中 %d 路正常返回真实公网 IP、完全免疫。测试完毕已自动归零 g_DnsCheatEnable=0。",
-			rep.FastForward, rep.PlainTested, rep.PlainHijacked, rep.PlainTested, m.host, rep.EncTested, rep.EncImmune,
+			rep.FastForward, rep.PlainTested, rep.PlainHijacked, rep.PlainTested, modemHost, rep.EncTested, rep.EncImmune,
 		)
 	} else {
 		rep.Verdict = "NOT_HIJACKED"
-		rep.Note = fmt.Sprintf("g_DnsCheatEnable=1 已激活，但 %d 路明文 UDP-53 均未返回 %s，请检查明细。已自动归零。", rep.PlainTested, m.host)
+		rep.Note = fmt.Sprintf("g_DnsCheatEnable=1 已激活，但 %d 路明文 UDP-53 均未返回 %s，请检查明细。已自动归零。", rep.PlainTested, modemHost)
 	}
 	return rep
 }
