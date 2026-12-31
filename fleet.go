@@ -53,8 +53,9 @@ type ModemFleetItem struct {
 // ModemFleet maintains lightweight read-only status snapshots for inactive modem profiles
 // so multi-WAN / dual-broadband setups can view all modems side-by-side on the overview page.
 type ModemFleet struct {
-	mu    sync.RWMutex
-	items map[string]ModemFleetItem
+	mu      sync.RWMutex
+	polling bool
+	items   map[string]ModemFleetItem
 }
 
 func NewModemFleet() *ModemFleet {
@@ -82,6 +83,19 @@ func (f *ModemFleet) PollInactive(cfg AppConfig) {
 		f.Prune(cfg)
 		return
 	}
+	f.mu.Lock()
+	if f.polling {
+		f.mu.Unlock()
+		return
+	}
+	f.polling = true
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		f.polling = false
+		f.mu.Unlock()
+	}()
+
 	var wg sync.WaitGroup
 	for _, p := range cfg.Profiles {
 		if p.ID == cfg.ActiveProfileID {

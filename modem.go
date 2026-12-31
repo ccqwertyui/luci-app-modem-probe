@@ -139,6 +139,13 @@ func NewModemClient(host, port, user, pass, ingestHost string) *ModemClient {
 	}
 }
 
+func (m *ModemClient) connParams() (host, port, user, pass, bindIface, ingestHost string) {
+	m.stateMu.RLock()
+	host, port, user, pass, bindIface, ingestHost = m.host, m.port, m.user, m.pass, m.bindIface, m.ingestHost
+	m.stateMu.RUnlock()
+	return
+}
+
 func (m *ModemClient) execTelnet(cmd string, timeout time.Duration) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -154,7 +161,8 @@ func (m *ModemClient) execTelnet(cmd string, timeout time.Duration) (string, err
 }
 
 func (m *ModemClient) execTelnetOnce(cmd string, timeout time.Duration) (string, bool, error) {
-	conn, err := dialModemTCP(m.host, m.port, m.bindIface, 5*time.Second)
+	host, port, user, pass, bindIface, _ := m.connParams()
+	conn, err := dialModemTCP(host, port, bindIface, 5*time.Second)
 	if err != nil {
 		return "", false, err
 	}
@@ -201,11 +209,11 @@ func (m *ModemClient) execTelnetOnce(cmd string, timeout time.Duration) (string,
 	if _, err := readUntil([][]byte{[]byte("Login:"), []byte("login:")}, 5*time.Second); err != nil {
 		return "", false, fmt.Errorf("wait login: %w", err)
 	}
-	_, _ = conn.Write([]byte(m.user + "\n"))
+	_, _ = conn.Write([]byte(user + "\n"))
 	if _, err := readUntil([][]byte{[]byte("Password:"), []byte("password:")}, 5*time.Second); err != nil {
 		return "", false, fmt.Errorf("wait password: %w", err)
 	}
-	_, _ = conn.Write([]byte(m.pass + "\n"))
+	_, _ = conn.Write([]byte(pass + "\n"))
 	if _, err := readUntil([][]byte{[]byte("/ # "), []byte("# ")}, 5*time.Second); err != nil {
 		return "", false, fmt.Errorf("wait prompt: %w", err)
 	}
@@ -860,20 +868,13 @@ func (m *ModemClient) Snapshot() map[string]interface{} {
 	} else {
 		metricsCopy.DnsCheatExpiresIn = 0
 	}
-	m.mu.Lock()
-	profID := m.profileID
-	profName := m.profileName
-	host := m.host
-	bindIface := m.bindIface
-	m.mu.Unlock()
-
 	return map[string]interface{}{
-		"active_profile_id":   profID,
-		"active_profile_name": profName,
-		"bind_iface":          bindIface,
+		"active_profile_id":   m.profileID,
+		"active_profile_name": m.profileName,
+		"bind_iface":          m.bindIface,
 		"metrics":             metricsCopy,
 		"caps":                m.caps,
-		"modem_host":          host,
+		"modem_host":          m.host,
 		"trend":               trend,
 		"toggles":             m.toggles,
 		"ebt_tracked":         tracked,

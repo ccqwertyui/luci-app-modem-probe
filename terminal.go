@@ -151,9 +151,7 @@ func HandleModemTerminalWS(m *ModemClient, w http.ResponseWriter, r *http.Reques
 		_ = ws.WriteText("\r\n[错误] 光猫客户端未初始化\r\n")
 		return
 	}
-	m.mu.Lock()
-	host, port, user, pass, bindIface := m.host, m.port, m.user, m.pass, m.bindIface
-	m.mu.Unlock()
+	host, port, user, pass, bindIface, _ := m.connParams()
 
 	label := host + ":" + port
 	if bindIface != "" {

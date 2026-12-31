@@ -614,7 +614,7 @@ func runDaemon() {
 			caps = modem.caps
 			modem.stateMu.RUnlock()
 		}
-		fleet.PollInactive(saved)
+		go fleet.PollInactive(saved)
 		writeJSON(w, 200, map[string]interface{}{
 			"ok":      true,
 			"profile": prof.ID,

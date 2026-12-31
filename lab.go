@@ -636,8 +636,9 @@ func (l *KernelLab) StartSafeCat(req SafeCatStartReq) (map[string]interface{}, e
 	if l.modem == nil {
 		return nil, errors.New("modem not initialized")
 	}
-	routerLocalIP := detectRouteLocalIP(l.modem.host)
-	v4, v6, all, err := validateSafeCatIPs(req.IPs, l.modem.host, routerLocalIP)
+	modemHost, _, _, _, bindIface, _ := l.modem.connParams()
+	routerLocalIP := detectRouteLocalIPFor(modemHost, bindIface)
+	v4, v6, all, err := validateSafeCatIPs(req.IPs, modemHost, routerLocalIP)
 	if err != nil {
 		return nil, err
 	}

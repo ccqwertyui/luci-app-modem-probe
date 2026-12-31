@@ -248,3 +248,37 @@ eth0: 2500Mbps Full UP
 		t.Fatalf("unexpected optical power rx=%v tx=%v", rx, tx)
 	}
 }
+
+func TestSnapshotDoesNotBlockOnTelnetLock(t *testing.T) {
+	m := NewModemClient("192.168.1.1", "23", "root", "Zte521", "192.168.1.254:9900")
+	m.UpdateConnection(AppConfig{
+		ActiveProfileID: "modem-2",
+		Profiles: []ModemProfile{{
+			ID:        "modem-2",
+			Name:      "副猫",
+			ModemHost: "192.168.2.1",
+			ModemPort: "23",
+			ModemUser: "root",
+			ModemPass: "Zte521",
+			BindIface: "eth2",
+		}},
+		ModemHost: "192.168.2.1",
+		ModemPort: "23",
+		ModemUser: "root",
+		ModemPass: "Zte521",
+		BindIface: "eth2",
+	})
+
+	// Simulate an active 20s Telnet call holding m.mu
+	m.mu.Lock()
+	done := make(chan map[string]interface{}, 1)
+	go func() {
+		done <- m.Snapshot()
+	}()
+	snap := <-done
+	m.mu.Unlock()
+
+	if snap["active_profile_id"] != "modem-2" || snap["modem_host"] != "192.168.2.1" || snap["bind_iface"] != "eth2" {
+		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
+}

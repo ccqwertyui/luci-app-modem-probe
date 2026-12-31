@@ -511,7 +511,7 @@ func (c AppConfig) Redacted() map[string]interface{} {
 // UpdateConnection updates ModemClient live connection parameters without daemon restart.
 func (m *ModemClient) UpdateConnection(cfg AppConfig) {
 	ap := cfg.ActiveProfile()
-	m.mu.Lock()
+	m.stateMu.Lock()
 	switched := m.profileID != ap.ID || m.host != cfg.ModemHost || m.bindIface != cfg.BindIface
 	m.profileID = ap.ID
 	m.profileName = ap.Name
@@ -521,25 +521,18 @@ func (m *ModemClient) UpdateConnection(cfg AppConfig) {
 	m.pass = cfg.ModemPass
 	m.bindIface = cfg.BindIface
 	m.ingestHost = resolveIngestHostPort(cfg)
-	m.mu.Unlock()
-
 	if switched {
-		m.stateMu.Lock()
 		m.metrics = ModemMetrics{}
 		m.caps = ModemCapabilities{}
 		m.trend = make([]TrendPoint, 0, 90)
 		m.ebtLive = nil
-		m.stateMu.Unlock()
 	}
+	m.stateMu.Unlock()
 }
 
 // ProbeCapabilities runs a comprehensive read-only capability & compatibility check on the connected modem.
 func (m *ModemClient) ProbeCapabilities() ModemCapabilities {
-	m.mu.Lock()
-	modemHost := m.host
-	bindIface := m.bindIface
-	ingestHost := m.ingestHost
-	m.mu.Unlock()
+	modemHost, _, _, _, bindIface, ingestHost := m.connParams()
 
 	caps := ModemCapabilities{
 		CheckedAt:        time.Now().Unix(),

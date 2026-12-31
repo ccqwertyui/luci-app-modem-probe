@@ -507,14 +507,15 @@ func (m *ModemClient) RunHostSecurityAudit() (HostAuditReport, error) {
 	}
 	sec := splitSections(out)
 	policy, wanDrops, scPkts, scBytes := parseAuditIptablesWanDrops(sec["IPT"])
-	routerLocalIP := detectRouteLocalIP(m.host)
+	modemHost, _, _, _, bindIface, _ := m.connParams()
+	routerLocalIP := detectRouteLocalIPFor(modemHost, bindIface)
 
 	rep.OK = true
 	rep.InputPolicy = policy
 	rep.MsecProbe = parseAuditMsecProbe(sec["MSEC_FW"], sec["MSEC_DEP"], sec["PS"], sec["MSEC_CFG"], sec["SCAT4"], sec["SCAT6"], scPkts, scBytes)
 	rep.Listeners = parseAuditListeners(sec["NETSTAT"], wanDrops, wanMode)
 	rep.Daemons = parseAuditDaemons(sec["PS"])
-	rep.Outbound = parseAuditOutbound(sec["NETSTAT"], m.host, routerLocalIP)
+	rep.Outbound = parseAuditOutbound(sec["NETSTAT"], modemHost, routerLocalIP)
 	rep.LeftoverNAT = parseAuditLeftoverNAT(sec["NAT"])
 
 	var advice []string
