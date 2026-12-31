@@ -18,16 +18,30 @@ import (
 
 const defaultConfigPath = "/etc/modem-probe/config.json"
 
+type ModemProfile struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	ModemHost  string `json:"modem_host"`
+	ModemPort  string `json:"modem_port"`
+	ModemUser  string `json:"modem_user"`
+	ModemPass  string `json:"modem_pass"`
+	BindIface  string `json:"bind_iface,omitempty"`  // optional Linux netdev (e.g. "eth1") for duplicate-IP dual-WAN modems
+	IngestAddr string `json:"ingest_addr,omitempty"` // e.g. "192.168.1.254:9900" or "" (auto-detect)
+}
+
 type AppConfig struct {
-	ModemHost    string `json:"modem_host"`
-	ModemPort    string `json:"modem_port"`
-	ModemUser    string `json:"modem_user"`
-	ModemPass    string `json:"modem_pass"`
-	IngestAddr   string `json:"ingest_addr"` // e.g. "192.168.1.254:9900" or "" (auto-detect)
-	LandingPort  int    `json:"landing_port"`
-	ConfigPath   string `json:"config_path,omitempty"`
-	DetectedIP   string `json:"detected_ingest_ip,omitempty"`
-	Configured   bool   `json:"-"`
+	ModemHost       string         `json:"modem_host"`
+	ModemPort       string         `json:"modem_port"`
+	ModemUser       string         `json:"modem_user"`
+	ModemPass       string         `json:"modem_pass"`
+	BindIface       string         `json:"bind_iface,omitempty"`
+	IngestAddr      string         `json:"ingest_addr"` // e.g. "192.168.1.254:9900" or "" (auto-detect)
+	LandingPort     int            `json:"landing_port"`
+	ActiveProfileID string         `json:"active_profile_id,omitempty"`
+	Profiles        []ModemProfile `json:"profiles,omitempty"`
+	ConfigPath      string         `json:"config_path,omitempty"`
+	DetectedIP      string         `json:"detected_ingest_ip,omitempty"`
+	Configured      bool           `json:"-"`
 }
 
 type SiblingVLANInfo struct {
@@ -74,6 +88,25 @@ func configFilePath() string {
 
 // detectRouteLocalIP finds the router's local IP used to reach targetHost (no packets actually sent on UDP dial).
 func detectRouteLocalIP(targetHost string) string {
+	return detectRouteLocalIPFor(targetHost, "")
+}
+
+// detectRouteLocalIPFor prefers the IPv4 assigned to bindIface when specified (duplicate-IP multi-WAN),
+// falling back to routing-table UDP dial otherwise.
+func detectRouteLocalIPFor(targetHost, bindIface string) string {
+	if ifaceName := strings.TrimSpace(bindIface); ifaceName != "" {
+		if nif, err := net.InterfaceByName(ifaceName); err == nil {
+			if addrs, err := nif.Addrs(); err == nil {
+				for _, a := range addrs {
+					if ipn, ok := a.(*net.IPNet); ok && ipn.IP != nil {
+						if v4 := ipn.IP.To4(); v4 != nil && !v4.IsLoopback() {
+							return v4.String()
+						}
+					}
+				}
+			}
+		}
+	}
 	host := strings.TrimSpace(targetHost)
 	if host == "" {
 		host = "192.168.1.1"
@@ -89,18 +122,97 @@ func detectRouteLocalIP(targetHost string) string {
 	return ""
 }
 
-func resolveIngestHostPort(cfg AppConfig) string {
-	raw := strings.TrimSpace(cfg.IngestAddr)
+func resolveProfileIngestHostPort(p ModemProfile) string {
+	raw := strings.TrimSpace(p.IngestAddr)
 	if raw != "" && !strings.EqualFold(raw, "auto") {
 		if !strings.Contains(raw, ":") {
 			raw += ":9900"
 		}
 		return raw
 	}
-	if ip := detectRouteLocalIP(cfg.ModemHost); ip != "" {
+	if ip := detectRouteLocalIPFor(p.ModemHost, p.BindIface); ip != "" {
 		return ip + ":9900"
 	}
 	return envOr("LISTEN_LAN", defaultListenLAN)
+}
+
+func resolveIngestHostPort(cfg AppConfig) string {
+	return resolveProfileIngestHostPort(ModemProfile{
+		ModemHost:  cfg.ModemHost,
+		BindIface:  cfg.BindIface,
+		IngestAddr: cfg.IngestAddr,
+	})
+}
+
+var (
+	reValidBindIface = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,32}$`)
+	reValidProfileID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,40}$`)
+)
+
+func syncConfigFromActiveProfile(cfg *AppConfig) {
+	if len(cfg.Profiles) == 0 {
+		cfg.Profiles = []ModemProfile{{
+			ID:         "default",
+			Name:       "默认光猫",
+			ModemHost:  cfg.ModemHost,
+			ModemPort:  cfg.ModemPort,
+			ModemUser:  cfg.ModemUser,
+			ModemPass:  cfg.ModemPass,
+			BindIface:  cfg.BindIface,
+			IngestAddr: cfg.IngestAddr,
+		}}
+		cfg.ActiveProfileID = "default"
+	}
+	activeIdx := -1
+	for i := range cfg.Profiles {
+		if strings.TrimSpace(cfg.Profiles[i].ID) == "" {
+			cfg.Profiles[i].ID = fmt.Sprintf("modem-%d", i+1)
+		}
+		if strings.TrimSpace(cfg.Profiles[i].Name) == "" {
+			cfg.Profiles[i].Name = "光猫 " + cfg.Profiles[i].ModemHost
+		}
+		if strings.TrimSpace(cfg.Profiles[i].ModemPort) == "" {
+			cfg.Profiles[i].ModemPort = "23"
+		}
+		if strings.TrimSpace(cfg.Profiles[i].ModemUser) == "" {
+			cfg.Profiles[i].ModemUser = "root"
+		}
+		if cfg.Profiles[i].ID == cfg.ActiveProfileID {
+			activeIdx = i
+		}
+	}
+	if activeIdx < 0 {
+		activeIdx = 0
+		cfg.ActiveProfileID = cfg.Profiles[0].ID
+	}
+	ap := cfg.Profiles[activeIdx]
+	cfg.ModemHost = ap.ModemHost
+	cfg.ModemPort = ap.ModemPort
+	cfg.ModemUser = ap.ModemUser
+	cfg.ModemPass = ap.ModemPass
+	cfg.BindIface = ap.BindIface
+	cfg.IngestAddr = ap.IngestAddr
+}
+
+func (c AppConfig) ActiveProfile() ModemProfile {
+	for _, p := range c.Profiles {
+		if p.ID == c.ActiveProfileID {
+			return p
+		}
+	}
+	if len(c.Profiles) > 0 {
+		return c.Profiles[0]
+	}
+	return ModemProfile{
+		ID:         "default",
+		Name:       "默认光猫",
+		ModemHost:  c.ModemHost,
+		ModemPort:  c.ModemPort,
+		ModemUser:  c.ModemUser,
+		ModemPass:  c.ModemPass,
+		BindIface:  c.BindIface,
+		IngestAddr: c.IngestAddr,
+	}
 }
 
 func LoadAppConfig() AppConfig {
@@ -132,41 +244,48 @@ func LoadAppConfig() AppConfig {
 			if disk.ModemPass != "" {
 				cfg.ModemPass = disk.ModemPass
 			}
+			cfg.BindIface = strings.TrimSpace(disk.BindIface)
 			if strings.TrimSpace(disk.IngestAddr) != "" {
 				cfg.IngestAddr = strings.TrimSpace(disk.IngestAddr)
 			}
 			if disk.LandingPort > 1024 && disk.LandingPort <= 65535 {
 				cfg.LandingPort = disk.LandingPort
 			}
+			if len(disk.Profiles) > 0 {
+				cfg.Profiles = disk.Profiles
+				cfg.ActiveProfileID = strings.TrimSpace(disk.ActiveProfileID)
+			}
 		}
 	}
+	syncConfigFromActiveProfile(&cfg)
 	cfg.ConfigPath = fp
-	cfg.DetectedIP = detectRouteLocalIP(cfg.ModemHost)
+	cfg.DetectedIP = detectRouteLocalIPFor(cfg.ModemHost, cfg.BindIface)
 	return cfg
 }
 
-func SaveAppConfig(in AppConfig) (AppConfig, error) {
+func validateModemProfile(in ModemProfile, existingPass string) (ModemProfile, error) {
 	host := strings.TrimSpace(in.ModemHost)
 	if ip := net.ParseIP(host); ip == nil || ip.To4() == nil {
-		return AppConfig{}, errors.New("光猫管理 IP 必须是合法的 IPv4 地址（例如 192.168.1.1）")
+		return ModemProfile{}, errors.New("光猫管理 IP 必须是合法的 IPv4 地址（例如 192.168.1.1）")
 	}
 	portStr := strings.TrimSpace(in.ModemPort)
 	if portStr == "" {
 		portStr = "23"
 	}
 	if p, err := strconv.Atoi(portStr); err != nil || p < 1 || p > 65535 {
-		return AppConfig{}, errors.New("Telnet 端口必须在 1–65535 之间")
+		return ModemProfile{}, errors.New("Telnet 端口必须在 1–65535 之间")
 	}
 	user := strings.TrimSpace(in.ModemUser)
 	if user == "" || len(user) > 64 {
-		return AppConfig{}, errors.New("Telnet 用户名不能为空且不超过 64 字符")
+		return ModemProfile{}, errors.New("Telnet 用户名不能为空且不超过 64 字符")
 	}
-
-	cur := LoadAppConfig()
+	bindIface := strings.TrimSpace(in.BindIface)
+	if bindIface != "" && !reValidBindIface.MatchString(bindIface) {
+		return ModemProfile{}, errors.New("绑定出口网卡名称不合法（示例：eth1、eth2 或 wan2）")
+	}
 	pass := in.ModemPass
 	if pass == "" {
-		// Empty password field on save keeps existing stored password
-		pass = cur.ModemPass
+		pass = existingPass
 	}
 	ingest := strings.TrimSpace(in.IngestAddr)
 	if strings.EqualFold(ingest, "auto") {
@@ -177,27 +296,46 @@ func SaveAppConfig(in AppConfig) (AppConfig, error) {
 		if strings.Contains(ingest, ":") {
 			hh, pp, err := net.SplitHostPort(ingest)
 			if err != nil {
-				return AppConfig{}, errors.New("回连监听地址格式应为 IP:端口（如 192.168.1.254:9900）或留空自动探测")
+				return ModemProfile{}, errors.New("回连监听地址格式应为 IP:端口（如 192.168.1.254:9900）或留空自动探测")
 			}
 			if pn, e := strconv.Atoi(pp); e != nil || pn < 1024 || pn > 65535 {
-				return AppConfig{}, errors.New("回连监听端口无效")
+				return ModemProfile{}, errors.New("回连监听端口无效")
 			}
 			h = hh
 		}
 		if ip := net.ParseIP(h); ip == nil || ip.To4() == nil {
-			return AppConfig{}, errors.New("回连监听 IP 必须是合法 IPv4 地址")
+			return ModemProfile{}, errors.New("回连监听 IP 必须是合法 IPv4 地址")
 		}
 	}
-
-	cfg := AppConfig{
-		ModemHost:   host,
-		ModemPort:   portStr,
-		ModemUser:   user,
-		ModemPass:   pass,
-		IngestAddr:  ingest,
-		LandingPort: cur.LandingPort,
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		if bindIface != "" {
+			name = fmt.Sprintf("光猫 %s (%s)", host, bindIface)
+		} else {
+			name = "光猫 " + host
+		}
 	}
+	if len([]rune(name)) > 40 {
+		name = string([]rune(name)[:40])
+	}
+	id := strings.TrimSpace(in.ID)
+	if id != "" && !reValidProfileID.MatchString(id) {
+		return ModemProfile{}, errors.New("配置 ID 仅支持字母、数字、下划线和连字符")
+	}
+	return ModemProfile{
+		ID:         id,
+		Name:       name,
+		ModemHost:  host,
+		ModemPort:  portStr,
+		ModemUser:  user,
+		ModemPass:  pass,
+		BindIface:  bindIface,
+		IngestAddr: ingest,
+	}, nil
+}
 
+func persistAppConfig(cfg AppConfig) (AppConfig, error) {
+	syncConfigFromActiveProfile(&cfg)
 	cfgMu.Lock()
 	fp := configFilePath()
 	_ = os.MkdirAll(filepath.Dir(fp), 0755)
@@ -208,51 +346,208 @@ func SaveAppConfig(in AppConfig) (AppConfig, error) {
 		return AppConfig{}, fmt.Errorf("写入配置文件失败: %v", err)
 	}
 	cfg.ConfigPath = fp
-	cfg.DetectedIP = detectRouteLocalIP(cfg.ModemHost)
+	cfg.DetectedIP = detectRouteLocalIPFor(cfg.ModemHost, cfg.BindIface)
 	cfg.Configured = true
 	return cfg, nil
 }
 
+func SaveAppConfig(in AppConfig) (AppConfig, error) {
+	cur := LoadAppConfig()
+	ap := cur.ActiveProfile()
+	clean, err := validateModemProfile(ModemProfile{
+		ID:         ap.ID,
+		Name:       ap.Name,
+		ModemHost:  in.ModemHost,
+		ModemPort:  in.ModemPort,
+		ModemUser:  in.ModemUser,
+		ModemPass:  in.ModemPass,
+		BindIface:  in.BindIface,
+		IngestAddr: in.IngestAddr,
+	}, ap.ModemPass)
+	if err != nil {
+		return AppConfig{}, err
+	}
+	for i := range cur.Profiles {
+		if cur.Profiles[i].ID == cur.ActiveProfileID {
+			cur.Profiles[i] = clean
+			break
+		}
+	}
+	return persistAppConfig(cur)
+}
+
+func UpsertModemProfile(in ModemProfile, activate bool) (AppConfig, ModemProfile, error) {
+	cur := LoadAppConfig()
+	existingIdx := -1
+	existingPass := ""
+	if strings.TrimSpace(in.ID) != "" {
+		for i, p := range cur.Profiles {
+			if p.ID == strings.TrimSpace(in.ID) {
+				existingIdx = i
+				existingPass = p.ModemPass
+				break
+			}
+		}
+	}
+	clean, err := validateModemProfile(in, existingPass)
+	if err != nil {
+		return AppConfig{}, ModemProfile{}, err
+	}
+	if existingIdx >= 0 {
+		cur.Profiles[existingIdx] = clean
+	} else {
+		if len(cur.Profiles) >= 16 {
+			return AppConfig{}, ModemProfile{}, errors.New("最多支持保存 16 个光猫配置")
+		}
+		if clean.ID == "" {
+			used := map[string]bool{}
+			for _, p := range cur.Profiles {
+				used[p.ID] = true
+			}
+			for n := len(cur.Profiles) + 1; ; n++ {
+				cand := fmt.Sprintf("modem-%d", n)
+				if !used[cand] {
+					clean.ID = cand
+					break
+				}
+			}
+		}
+		cur.Profiles = append(cur.Profiles, clean)
+	}
+	if activate || cur.ActiveProfileID == "" {
+		cur.ActiveProfileID = clean.ID
+	}
+	saved, err := persistAppConfig(cur)
+	if err != nil {
+		return AppConfig{}, ModemProfile{}, err
+	}
+	return saved, clean, nil
+}
+
+func SelectActiveModemProfile(id string) (AppConfig, ModemProfile, error) {
+	id = strings.TrimSpace(id)
+	cur := LoadAppConfig()
+	var target ModemProfile
+	found := false
+	for _, p := range cur.Profiles {
+		if p.ID == id {
+			target = p
+			found = true
+			break
+		}
+	}
+	if !found {
+		return AppConfig{}, ModemProfile{}, fmt.Errorf("未找到光猫配置: %s", id)
+	}
+	cur.ActiveProfileID = target.ID
+	saved, err := persistAppConfig(cur)
+	if err != nil {
+		return AppConfig{}, ModemProfile{}, err
+	}
+	return saved, target, nil
+}
+
+func DeleteModemProfile(id string) (AppConfig, error) {
+	id = strings.TrimSpace(id)
+	cur := LoadAppConfig()
+	if len(cur.Profiles) <= 1 {
+		return AppConfig{}, errors.New("至少需要保留一个光猫配置")
+	}
+	next := make([]ModemProfile, 0, len(cur.Profiles)-1)
+	found := false
+	for _, p := range cur.Profiles {
+		if p.ID == id {
+			found = true
+			continue
+		}
+		next = append(next, p)
+	}
+	if !found {
+		return AppConfig{}, fmt.Errorf("未找到光猫配置: %s", id)
+	}
+	cur.Profiles = next
+	if cur.ActiveProfileID == id {
+		cur.ActiveProfileID = next[0].ID
+	}
+	return persistAppConfig(cur)
+}
+
 func (c AppConfig) Redacted() map[string]interface{} {
+	profiles := make([]map[string]interface{}, 0, len(c.Profiles))
+	for _, p := range c.Profiles {
+		profiles = append(profiles, map[string]interface{}{
+			"id":                 p.ID,
+			"name":               p.Name,
+			"modem_host":         p.ModemHost,
+			"modem_port":         p.ModemPort,
+			"modem_user":         p.ModemUser,
+			"has_password":       p.ModemPass != "",
+			"bind_iface":         p.BindIface,
+			"ingest_addr":        p.IngestAddr,
+			"resolved_ingest":    resolveProfileIngestHostPort(p),
+			"detected_ingest_ip": detectRouteLocalIPFor(p.ModemHost, p.BindIface),
+			"active":             p.ID == c.ActiveProfileID,
+		})
+	}
+	ap := c.ActiveProfile()
 	return map[string]interface{}{
-		"modem_host":         c.ModemHost,
-		"modem_port":         c.ModemPort,
-		"modem_user":         c.ModemUser,
-		"has_password":       c.ModemPass != "",
-		"configured":         c.Configured,
-		"ingest_addr":        c.IngestAddr,
-		"resolved_ingest":    resolveIngestHostPort(c),
-		"detected_ingest_ip": detectRouteLocalIP(c.ModemHost),
-		"landing_port":       c.LandingPort,
-		"config_path":        c.ConfigPath,
+		"active_profile_id":   c.ActiveProfileID,
+		"active_profile_name": ap.Name,
+		"profiles":            profiles,
+		"modem_host":          c.ModemHost,
+		"modem_port":          c.ModemPort,
+		"modem_user":          c.ModemUser,
+		"bind_iface":          c.BindIface,
+		"has_password":        c.ModemPass != "",
+		"configured":          c.Configured,
+		"ingest_addr":         c.IngestAddr,
+		"resolved_ingest":     resolveIngestHostPort(c),
+		"detected_ingest_ip":  detectRouteLocalIPFor(c.ModemHost, c.BindIface),
+		"landing_port":        c.LandingPort,
+		"config_path":         c.ConfigPath,
 	}
 }
 
 // UpdateConnection updates ModemClient live connection parameters without daemon restart.
 func (m *ModemClient) UpdateConnection(cfg AppConfig) {
+	ap := cfg.ActiveProfile()
 	m.mu.Lock()
+	switched := m.profileID != ap.ID || m.host != cfg.ModemHost || m.bindIface != cfg.BindIface
+	m.profileID = ap.ID
+	m.profileName = ap.Name
 	m.host = cfg.ModemHost
 	m.port = cfg.ModemPort
 	m.user = cfg.ModemUser
 	m.pass = cfg.ModemPass
+	m.bindIface = cfg.BindIface
 	m.ingestHost = resolveIngestHostPort(cfg)
 	m.mu.Unlock()
+
+	if switched {
+		m.stateMu.Lock()
+		m.metrics = ModemMetrics{}
+		m.caps = ModemCapabilities{}
+		m.trend = make([]TrendPoint, 0, 90)
+		m.ebtLive = nil
+		m.stateMu.Unlock()
+	}
 }
 
 // ProbeCapabilities runs a comprehensive read-only capability & compatibility check on the connected modem.
 func (m *ModemClient) ProbeCapabilities() ModemCapabilities {
 	m.mu.Lock()
 	modemHost := m.host
+	bindIface := m.bindIface
 	ingestHost := m.ingestHost
 	m.mu.Unlock()
 
 	caps := ModemCapabilities{
 		CheckedAt:        time.Now().Unix(),
-		RouterIngestIP:   detectRouteLocalIP(modemHost),
+		RouterIngestIP:   detectRouteLocalIPFor(modemHost, bindIface),
 		WanModeSummary:   "unknown",
 		IngestProbeTotal: 3,
 	}
-	routeDev, routeZone, routeAllowed, siblingVLANs := detectRouterModemTopology(modemHost, ingestHost)
+	routeDev, routeZone, routeAllowed, siblingVLANs := detectRouterModemTopology(modemHost, bindIface, ingestHost)
 	caps.ModemRouteDev = routeDev
 	caps.ModemRouteZone = routeZone
 	caps.ModemRouteAllowed = routeAllowed
@@ -759,17 +1054,20 @@ func parseUCINetworkAndFirewall(netRaw, fwRaw, routeDev, modemIP, ingestIP, inge
 	return routeZone, routeAllowed, out
 }
 
-func detectRouterModemTopology(modemIP, ingestHostPort string) (string, string, bool, []SiblingVLANInfo) {
+func detectRouterModemTopology(modemIP, bindIface, ingestHostPort string) (string, string, bool, []SiblingVLANInfo) {
 	if net.ParseIP(strings.TrimSpace(modemIP)) == nil {
 		return "", "", false, nil
 	}
-	routeOut, err := exec.Command("ip", "-4", "-o", "route", "get", strings.TrimSpace(modemIP)).Output()
-	if err != nil {
-		return "", "", false, nil
-	}
-	routeDev := parseRouteDev(string(routeOut))
+	routeDev := strings.TrimSpace(bindIface)
 	if routeDev == "" {
-		return "", "", false, nil
+		routeOut, err := exec.Command("ip", "-4", "-o", "route", "get", strings.TrimSpace(modemIP)).Output()
+		if err != nil {
+			return "", "", false, nil
+		}
+		routeDev = parseRouteDev(string(routeOut))
+		if routeDev == "" {
+			return "", "", false, nil
+		}
 	}
 
 	var allDevs []string

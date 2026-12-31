@@ -151,9 +151,17 @@ func HandleModemTerminalWS(m *ModemClient, w http.ResponseWriter, r *http.Reques
 		_ = ws.WriteText("\r\n[错误] 光猫客户端未初始化\r\n")
 		return
 	}
-	_ = ws.WriteText("[连接中] 正在建立光猫 Telnet 终端 (" + m.host + ":" + m.port + ")...\r\n")
+	m.mu.Lock()
+	host, port, user, pass, bindIface := m.host, m.port, m.user, m.pass, m.bindIface
+	m.mu.Unlock()
 
-	tconn, err := net.DialTimeout("tcp", net.JoinHostPort(m.host, m.port), 5*time.Second)
+	label := host + ":" + port
+	if bindIface != "" {
+		label += " via " + bindIface
+	}
+	_ = ws.WriteText("[连接中] 正在建立光猫 Telnet 终端 (" + label + ")...\r\n")
+
+	tconn, err := dialModemTCP(host, port, bindIface, 5*time.Second)
 	if err != nil {
 		_ = ws.WriteText("[错误] 无法连接光猫 Telnet: " + err.Error() + "\r\n")
 		return
@@ -205,10 +213,10 @@ func HandleModemTerminalWS(m *ModemClient, w http.ResponseWriter, r *http.Reques
 						low := strings.ToLower(loginBuf.String())
 						if !sentUser && strings.Contains(low, "login:") {
 							sentUser = true
-							_, _ = tconn.Write([]byte(m.user + "\n"))
+							_, _ = tconn.Write([]byte(user + "\n"))
 						} else if sentUser && !sentPass && strings.Contains(low, "password:") {
 							sentPass = true
-							_, _ = tconn.Write([]byte(m.pass + "\n"))
+							_, _ = tconn.Write([]byte(pass + "\n"))
 						}
 					}
 					if err := ws.WriteText(string(chunk)); err != nil {

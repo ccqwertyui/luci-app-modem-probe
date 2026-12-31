@@ -99,12 +99,15 @@ type ProbeToggles struct {
 }
 
 type ModemClient struct {
-	host       string
-	port       string
-	user       string
-	pass       string
-	ingestHost string
-	mu         sync.Mutex
+	profileID   string
+	profileName string
+	host        string
+	port        string
+	user        string
+	pass        string
+	bindIface   string
+	ingestHost  string
+	mu          sync.Mutex
 
 	stateMu       sync.RWMutex
 	metrics       ModemMetrics
@@ -151,7 +154,7 @@ func (m *ModemClient) execTelnet(cmd string, timeout time.Duration) (string, err
 }
 
 func (m *ModemClient) execTelnetOnce(cmd string, timeout time.Duration) (string, bool, error) {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(m.host, m.port), 5*time.Second)
+	conn, err := dialModemTCP(m.host, m.port, m.bindIface, 5*time.Second)
 	if err != nil {
 		return "", false, err
 	}
@@ -857,13 +860,23 @@ func (m *ModemClient) Snapshot() map[string]interface{} {
 	} else {
 		metricsCopy.DnsCheatExpiresIn = 0
 	}
+	m.mu.Lock()
+	profID := m.profileID
+	profName := m.profileName
+	host := m.host
+	bindIface := m.bindIface
+	m.mu.Unlock()
+
 	return map[string]interface{}{
-		"metrics":     metricsCopy,
-		"caps":        m.caps,
-		"modem_host":  m.host,
-		"trend":       trend,
-		"toggles":     m.toggles,
-		"ebt_tracked": tracked,
-		"ebt_live":    live,
+		"active_profile_id":   profID,
+		"active_profile_name": profName,
+		"bind_iface":          bindIface,
+		"metrics":             metricsCopy,
+		"caps":                m.caps,
+		"modem_host":          host,
+		"trend":               trend,
+		"toggles":             m.toggles,
+		"ebt_tracked":         tracked,
+		"ebt_live":            live,
 	}
 }

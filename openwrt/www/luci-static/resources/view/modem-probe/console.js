@@ -131,12 +131,19 @@ return view.extend({
 	termBuffer: '',
 	termOutEl: null,
 	cfgForm: {
+		id: '',
+		name: '',
 		modem_host: '192.168.1.1',
 		modem_port: '23',
 		modem_user: 'root',
 		modem_pass: '',
-		ingest_addr: ''
+		bind_iface: '',
+		ingest_addr: '',
+		has_password: false,
+		is_new: false
 	},
+	fleetBusy: false,
+	switchBusy: false,
 	labCfg: {
 		hr_host: 'neverssl.com',
 		hr_uri: '/',
@@ -296,6 +303,44 @@ return view.extend({
 		});
 	},
 
+	switchModemProfile: function (profileId) {
+		var self = this;
+		if (!profileId || self.switchBusy) return Promise.resolve();
+		self.switchBusy = true;
+		if (self.termWS) {
+			try { self.termWS.close(); } catch (e) {}
+			self.termWS = null;
+			self.termConnected = false;
+		}
+		self.rerenderTopBar();
+		self.rerenderTabBody();
+		return callApi('profile_select', { id: profileId }).then(function (r) {
+			self.switchBusy = false;
+			if (r && r.ok) {
+				if (r.config) {
+					self.lastConfig = r.config;
+					self.syncCfgFormFromServer(r.config);
+				}
+				if (r.caps) self.lastCaps = r.caps;
+				self.lastAdmin = null;
+				self.lastAudit = null;
+				self.lastHwProfile = null;
+				self.lastDiag = '';
+				ui.addNotification(null, E('p', '已切换当前光猫：' + ((r.config && r.config.active_profile_name) || profileId) + ' (' + ((r.config && r.config.modem_host) || '') + ')'), 'info');
+				return self.refreshAdmin();
+			} else {
+				ui.addNotification(null, E('p', '切换光猫失败：' + ((r && r.error) || '未知错误')), 'danger');
+				self.rerenderTopBar();
+				self.rerenderTabBody();
+			}
+		}).catch(function (e) {
+			self.switchBusy = false;
+			ui.addNotification(null, E('p', '切换异常：' + e.message), 'danger');
+			self.rerenderTopBar();
+			self.rerenderTabBody();
+		});
+	},
+
 	// ======================== TOP STATUS BAR ========================
 	explainOfflineError: function (rawErr) {
 		var s = String(rawErr || '').trim();
@@ -349,11 +394,33 @@ return view.extend({
 
 		var caps = st.caps || this.lastCaps || {};
 		var hostDisp = st.modem_host || cfg.modem_host || '192.168.1.1';
+		var bindDisp = st.bind_iface || cfg.bind_iface || '';
 		var modelDisp = dev.ModelName || caps.model_name || '中兴光猫';
+		var profiles = Array.isArray(cfg.profiles) ? cfg.profiles : [];
+		var activeProfId = cfg.active_profile_id || st.active_profile_id || '';
+		var activeProfName = cfg.active_profile_name || st.active_profile_name || '';
+
+		var profileSwitcher = profiles.length > 1 ? E('select', {
+			style: 'min-height:28px;padding:2px 8px;font-size:12px;font-weight:600;',
+			disabled: self.switchBusy ? 'disabled' : null,
+			'change': function (ev) {
+				var targetId = ev.target.value;
+				if (targetId && targetId !== activeProfId) {
+					self.switchModemProfile(targetId);
+				}
+			}
+		}, profiles.map(function (p) {
+			var label = (p.name || p.id) + ' (' + p.modem_host + (p.bind_iface ? (' @ ' + p.bind_iface) : '') + ')';
+			return E('option', { value: p.id, selected: p.id === activeProfId ? 'selected' : null }, label);
+		})) : '';
+
+		var titleText = (activeProfName && profiles.length > 1 ? (activeProfName + ' · ') : '') +
+			modelDisp + ' (' + hostDisp + (bindDisp ? (' @ ' + bindDisp) : '') + ')';
 
 		var topBar = E('div', { 'class': 'mp-bar' }, [
 			E('div', { style: 'display:flex;flex-wrap:wrap;align-items:center;gap:6px;' }, [
-				E('strong', { style: 'margin-right:4px;' }, modelDisp + ' (' + hostDisp + ')'),
+				profileSwitcher,
+				E('strong', { style: 'margin-right:4px;' }, titleText),
 				connBadge, ponBadge, probeBadge, rogueBadge, cheatBadge, sbBadge, hrBadge, polBadge, ufBadge, scBadge
 			]),
 			E('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;' }, [
@@ -634,7 +701,84 @@ return view.extend({
 			])
 		]);
 
-		return E('div', {}, [telnetWarnBanner, kpis, devCard, safCard, kernelCard, trendCard]);
+		var fleet = Array.isArray(st.fleet) ? st.fleet : [];
+		var fleetCard = fleet.length > 1 ? E('div', { 'class': 'mp-card' }, [
+			E('div', { 'class': 'mp-row', style: 'justify-content:space-between;' }, [
+				E('h4', { style: 'margin:0;' }, '多光猫实时状态总览（共 ' + fleet.length + ' 台）'),
+				E('div', { 'class': 'mp-row', style: 'margin:0;' }, [
+					E('button', {
+						'class': 'cbi-button cbi-button-action',
+						disabled: self.fleetBusy ? 'disabled' : null,
+						'click': function () {
+							if (self.fleetBusy) return;
+							self.fleetBusy = true;
+							self.rerenderTabBody();
+							callApi('fleet_refresh').then(function (r) {
+								self.fleetBusy = false;
+								if (r && r.ok && Array.isArray(r.fleet)) {
+									if (!self.lastStatus) self.lastStatus = {};
+									self.lastStatus.fleet = r.fleet;
+								}
+								self.rerenderTabBody();
+							}).catch(function () {
+								self.fleetBusy = false;
+								self.rerenderTabBody();
+							});
+						}
+					}, self.fleetBusy ? '刷新中...' : '刷新全部光猫'),
+					E('button', {
+						'class': 'cbi-button',
+						'click': function () {
+							self.activeTab = 'settings';
+							self.rerenderTabBar();
+							self.rerenderTabBody();
+						}
+					}, '管理光猫列表')
+				])
+			]),
+			E('table', { 'class': 'mp-table' }, [
+				E('thead', {}, E('tr', {}, [
+					E('th', {}, '名称'),
+					E('th', {}, '地址 / 出口网口'),
+					E('th', {}, '状态'),
+					E('th', {}, '型号'),
+					E('th', {}, 'PON'),
+					E('th', {}, '收/发光 (dBm)'),
+					E('th', {}, '温度'),
+					E('th', {}, '运行时长'),
+					E('th', {}, '操作')
+				])),
+				E('tbody', {}, fleet.map(function (it) {
+					var stBadge = it.online ? badge('在线', 'ok') : (it.updated_at ? badge('离线', 'bad') : badge('待采样', 'mute'));
+					var ponTxt = it.pon_status ? (it.pon_status.indexOf('Registered') >= 0 ? badge('已注册', 'ok') : badge(it.pon_status, 'warn')) : '-';
+					var optTxt = it.online ? ((it.opt_rx_dbm || '-') + ' / ' + (it.opt_tx_dbm || '-')) : (it.error ? it.error.slice(0, 48) : '-');
+					return E('tr', { style: it.active ? 'background:rgba(37,99,235,.07);' : '' }, [
+						E('td', { style: 'font-weight:700;' }, [
+							it.name || it.id,
+							it.active ? ' ' : '',
+							it.active ? badge('当前', 'info') : ''
+						]),
+						E('td', { 'class': 'mp-mono' }, it.modem_host + ':' + (it.modem_port || '23') + (it.bind_iface ? (' @ ' + it.bind_iface) : '')),
+						E('td', {}, stBadge),
+						E('td', { 'class': 'mp-mono' }, it.model_name || '-'),
+						E('td', {}, ponTxt),
+						E('td', { 'class': 'mp-mono' }, optTxt),
+						E('td', { 'class': 'mp-mono' }, it.online && it.soc_temp_c ? (it.soc_temp_c + ' °C') : '-'),
+						E('td', { 'class': 'mp-mono' }, it.online && it.uptime_sec ? fmtDur(it.uptime_sec) : '-'),
+						E('td', {}, it.active
+							? badge('正在管理', 'ok')
+							: E('button', {
+								'class': 'cbi-button cbi-button-apply',
+								style: 'padding:2px 8px;font-size:12px;',
+								disabled: self.switchBusy ? 'disabled' : null,
+								'click': function () { self.switchModemProfile(it.id); }
+							}, '切换管理'))
+					]);
+				}))
+			])
+		]) : '';
+
+		return E('div', {}, [fleetCard, telnetWarnBanner, kpis, devCard, safCard, kernelCard, trendCard]);
 	},
 
 	// ======================== TAB 2: WAN & BRIDGE ========================
@@ -3417,13 +3561,44 @@ return view.extend({
 	},
 
 	// ======================== TAB 9: SETTINGS & COMPATIBILITY ========================
+	syncCfgFormFromProfile: function (p) {
+		if (!p) return;
+		this.cfgForm.id = p.id || '';
+		this.cfgForm.name = p.name || '';
+		this.cfgForm.modem_host = p.modem_host || '192.168.1.1';
+		this.cfgForm.modem_port = p.modem_port || '23';
+		this.cfgForm.modem_user = p.modem_user || 'root';
+		this.cfgForm.modem_pass = '';
+		this.cfgForm.bind_iface = p.bind_iface || '';
+		this.cfgForm.ingest_addr = p.ingest_addr || '';
+		this.cfgForm.has_password = !!p.has_password;
+		this.cfgForm.is_new = false;
+	},
+
 	syncCfgFormFromServer: function (cfg) {
 		if (!cfg) return;
+		var profiles = Array.isArray(cfg.profiles) ? cfg.profiles : [];
+		var active = null;
+		for (var i = 0; i < profiles.length; i++) {
+			if (profiles[i].id === cfg.active_profile_id || profiles[i].active) {
+				active = profiles[i];
+				break;
+			}
+		}
+		if (active) {
+			this.syncCfgFormFromProfile(active);
+			return;
+		}
+		this.cfgForm.id = cfg.active_profile_id || 'default';
+		this.cfgForm.name = cfg.active_profile_name || '默认光猫';
 		this.cfgForm.modem_host = cfg.modem_host || '192.168.1.1';
 		this.cfgForm.modem_port = cfg.modem_port || '23';
 		this.cfgForm.modem_user = cfg.modem_user || 'root';
 		this.cfgForm.modem_pass = '';
+		this.cfgForm.bind_iface = cfg.bind_iface || '';
 		this.cfgForm.ingest_addr = cfg.ingest_addr || '';
+		this.cfgForm.has_password = !!cfg.has_password;
+		this.cfgForm.is_new = false;
 	},
 
 	renderTabSettings: function () {
@@ -3432,6 +3607,10 @@ return view.extend({
 		var cfg = this.lastConfig || {};
 		var caps = this.lastCaps || st.caps || {};
 		var f = this.cfgForm;
+		var profiles = Array.isArray(cfg.profiles) ? cfg.profiles : [];
+		var fleet = Array.isArray(st.fleet) ? st.fleet : [];
+		var fleetMap = {};
+		fleet.forEach(function (it) { fleetMap[it.id] = it; });
 
 		var wanModeLabel = {
 			bridge: '纯桥接模式 (Bridge)',
@@ -3450,10 +3629,116 @@ return view.extend({
 			]);
 		};
 
+		var profilesCard = E('div', { 'class': 'mp-card' }, [
+			E('div', { 'class': 'mp-row', style: 'justify-content:space-between;' }, [
+				E('h4', { style: 'margin:0;' }, '已保存光猫列表（支持双宽带 / 多 WAN）'),
+				E('button', {
+					'class': 'cbi-button cbi-button-apply',
+					disabled: self.cfgBusy ? 'disabled' : null,
+					'click': function () {
+						var idx = profiles.length + 1;
+						self.cfgForm = {
+							id: '',
+							name: '光猫 ' + idx,
+							modem_host: '192.168.' + idx + '.1',
+							modem_port: '23',
+							modem_user: 'root',
+							modem_pass: '',
+							bind_iface: '',
+							ingest_addr: '',
+							has_password: false,
+							is_new: true
+						};
+						self.rerenderTabBody();
+					}
+				}, '+ 新增光猫')
+			]),
+			E('div', { 'class': 'mp-note' }, '可添加多台光猫并在顶部栏或总览页一键切换；总览页会自动并排展示所有光猫的在线与光功率状态。若多台光猫都是 192.168.1.1，可为每台填写各自的「指定出口网卡」（如 eth1 / eth2）独立访问。'),
+			E('table', { 'class': 'mp-table' }, [
+				E('thead', {}, E('tr', {}, [
+					E('th', {}, '名称'),
+					E('th', {}, '管理地址'),
+					E('th', {}, '出口网卡'),
+					E('th', {}, '回连地址'),
+					E('th', {}, '状态'),
+					E('th', {}, '操作')
+				])),
+				E('tbody', {}, (profiles.length ? profiles : [{
+					id: cfg.active_profile_id || 'default',
+					name: cfg.active_profile_name || '默认光猫',
+					modem_host: cfg.modem_host || '192.168.1.1',
+					modem_port: cfg.modem_port || '23',
+					modem_user: cfg.modem_user || 'root',
+					has_password: cfg.has_password,
+					bind_iface: cfg.bind_iface || '',
+					ingest_addr: cfg.ingest_addr || '',
+					resolved_ingest: cfg.resolved_ingest || '-',
+					active: true
+				}]).map(function (p) {
+					var fi = fleetMap[p.id];
+					var isAct = !!p.active || p.id === cfg.active_profile_id;
+					var stCell = fi ? (fi.online ? badge('在线', 'ok') : (fi.updated_at ? badge('离线', 'bad') : badge('待采样', 'mute')))
+						: (isAct && caps.online ? badge('在线', 'ok') : badge('未探测', 'mute'));
+					return E('tr', { style: isAct ? 'background:rgba(37,99,235,.07);' : '' }, [
+						E('td', { style: 'font-weight:700;' }, [p.name || p.id, isAct ? ' ' : '', isAct ? badge('当前', 'info') : '']),
+						E('td', { 'class': 'mp-mono' }, p.modem_host + ':' + (p.modem_port || '23')),
+						E('td', { 'class': 'mp-mono' }, p.bind_iface || '自动路由'),
+						E('td', { 'class': 'mp-mono' }, p.resolved_ingest || p.ingest_addr || '自动探测'),
+						E('td', {}, stCell),
+						E('td', {}, E('div', { 'class': 'mp-row', style: 'margin:0;gap:5px;' }, [
+							!isAct ? E('button', {
+								'class': 'cbi-button cbi-button-apply',
+								style: 'padding:2px 8px;font-size:12px;',
+								disabled: self.switchBusy ? 'disabled' : null,
+								'click': function () { self.switchModemProfile(p.id); }
+							}, '切换为当前') : '',
+							E('button', {
+								'class': 'cbi-button',
+								style: 'padding:2px 8px;font-size:12px;',
+								'click': function () {
+									self.syncCfgFormFromProfile(p);
+									self.rerenderTabBody();
+								}
+							}, '编辑'),
+							profiles.length > 1 ? E('button', {
+								'class': 'cbi-button cbi-button-reset',
+								style: 'padding:2px 8px;font-size:12px;',
+								disabled: self.cfgBusy ? 'disabled' : null,
+								'click': function () {
+									if (!window.confirm('确认删除光猫配置「' + (p.name || p.id) + ' (' + p.modem_host + ')」？')) return;
+									self.cfgBusy = true;
+									self.rerenderTabBody();
+									callApi('profile_delete', { id: p.id }).then(function (r) {
+										self.cfgBusy = false;
+										if (r && r.ok) {
+											if (r.config) {
+												self.lastConfig = r.config;
+												self.syncCfgFormFromServer(r.config);
+											}
+											if (r.caps) self.lastCaps = r.caps;
+											ui.addNotification(null, E('p', '已删除光猫配置：' + (p.name || p.id)), 'info');
+											return self.refreshAdmin();
+										} else {
+											ui.addNotification(null, E('p', '删除失败：' + ((r && r.error) || '未知错误')), 'danger');
+											self.rerenderTabBody();
+										}
+									}).catch(function (e) {
+										self.cfgBusy = false;
+										ui.addNotification(null, E('p', '删除异常：' + e.message), 'danger');
+										self.rerenderTabBody();
+									});
+								}
+							}, '删除') : ''
+						]))
+					]);
+				}))
+			])
+		]);
+
 		var formCard = E('div', { 'class': 'mp-card' }, [
 			E('div', { 'class': 'mp-row', style: 'justify-content:space-between;' }, [
-				E('h4', { style: 'margin:0;' }, '光猫连接与回连通道配置'),
-				caps.online ? badge('已连接 ' + (caps.model_name || 'ZTE ONT'), 'ok') : badge('未连接光猫', 'bad')
+				E('h4', { style: 'margin:0;' }, f.is_new ? '新增光猫连接配置' : ('编辑光猫配置：' + (f.name || f.id || '当前光猫'))),
+				f.is_new ? badge('新增模式', 'info') : (caps.online ? badge('已连接 ' + (caps.model_name || 'ZTE ONT'), 'ok') : badge('未连接光猫', 'bad'))
 			]),
 			E('div', { 'class': 'mp-note' }, '填入已开启 Telnet 的中兴光猫地址与凭据即可跨设备复用。密码留空保存时会保留已存储密码；回连监听地址留空则由软路由按路由表自动探测。'),
 			E('div', { 'class': 'mp-row', style: 'margin-bottom:10px;' }, [
@@ -3487,9 +3772,26 @@ return view.extend({
 						f.ingest_addr = '';
 						self.rerenderTabBody();
 					}
-				}, '回连地址改为自动探测')
+				}, '回连地址改为自动探测'),
+				f.is_new ? E('button', {
+					'class': 'cbi-button',
+					style: 'padding:2px 8px;font-size:12px;',
+					'click': function () {
+						self.syncCfgFormFromServer(cfg);
+						self.rerenderTabBody();
+					}
+				}, '取消新增') : ''
 			]),
 			E('div', { 'class': 'mp-form-grid' }, [
+				E('div', { 'class': 'mp-field' }, [
+					E('label', {}, '光猫备注名称'),
+					E('input', {
+						type: 'text',
+						value: f.name,
+						placeholder: '例如：电信宽带1 / F7015TV3-副线',
+						'input': function (ev) { f.name = ev.target.value; }
+					})
+				]),
 				E('div', { 'class': 'mp-field' }, [
 					E('label', {}, '光猫管理 IP (IPv4)'),
 					E('input', {
@@ -3518,12 +3820,21 @@ return view.extend({
 					})
 				]),
 				E('div', { 'class': 'mp-field' }, [
-					E('label', {}, 'Telnet 密码' + (cfg.has_password ? ' (已保存，留空保持不变)' : '')),
+					E('label', {}, 'Telnet 密码' + (!f.is_new && f.has_password ? ' (已保存，留空保持不变)' : '')),
 					E('input', {
 						type: 'password',
 						value: f.modem_pass,
-						placeholder: cfg.has_password ? '••••••••（留空不修改）' : '输入 Telnet 登录密码',
+						placeholder: (!f.is_new && f.has_password) ? '••••••••（留空不修改）' : '输入 Telnet 登录密码',
 						'input': function (ev) { f.modem_pass = ev.target.value; }
+					})
+				]),
+				E('div', { 'class': 'mp-field' }, [
+					E('label', {}, '指定出口网卡 (可选，双猫同 IP 时必填)'),
+					E('input', {
+						type: 'text',
+						value: f.bind_iface,
+						placeholder: '留空自动路由（双猫同 192.168.1.1 可填 eth1 / eth2）',
+						'input': function (ev) { f.bind_iface = ev.target.value; }
 					})
 				]),
 				E('div', { 'class': 'mp-field' }, [
@@ -3544,12 +3855,16 @@ return view.extend({
 						if (self.cfgBusy) return;
 						self.cfgBusy = true;
 						self.rerenderTabBody();
-						callApi('cfg_save', {
+						callApi('profile_upsert', {
+							id: f.is_new ? '' : (f.id || ''),
+							name: (f.name || '').trim(),
 							modem_host: (f.modem_host || '').trim(),
 							modem_port: (f.modem_port || '23').trim(),
 							modem_user: (f.modem_user || 'root').trim(),
 							modem_pass: f.modem_pass || '',
-							ingest_addr: (f.ingest_addr || '').trim()
+							bind_iface: (f.bind_iface || '').trim(),
+							ingest_addr: (f.ingest_addr || '').trim(),
+							activate: true
 						}).then(function (r) {
 							self.cfgBusy = false;
 							if (r && r.ok) {
@@ -3572,7 +3887,7 @@ return view.extend({
 							self.rerenderTabBody();
 						});
 					}
-				}, self.cfgBusy ? '保存并探测中...' : '保存并重连光猫'),
+				}, self.cfgBusy ? '保存并探测中...' : (f.is_new ? '添加并切换至此光猫' : '保存并重连光猫')),
 				E('button', {
 					'class': 'cbi-button cbi-button-action',
 					disabled: self.cfgBusy ? 'disabled' : null,
@@ -3740,7 +4055,7 @@ return view.extend({
 			])
 		]);
 
-		return E('div', {}, [formCard, capsCard]);
+		return E('div', {}, [profilesCard, formCard, capsCard]);
 	},
 
 	// ======================== FULL 417-APP PICKER MODAL ========================

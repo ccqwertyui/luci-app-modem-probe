@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -139,5 +141,110 @@ func TestDiagnoseProbeStartFailure(t *testing.T) {
 	msg3 := diagnoseProbeStartFailure(ModemMetrics{KoLoaded: true, ProbeRunning: false}, "empty", "192.168.1.2:9900")
 	if !strings.Contains(msg3, "192.168.1.2:9900") {
 		t.Fatalf("expected generic fallback with ingestHost, got %q", msg3)
+	}
+}
+
+func TestMultiModemProfilesAndLegacyMigration(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.json")
+	t.Setenv("CONFIG_PATH", cfgPath)
+
+	// 1. Legacy single-modem config.json auto-migrates to 1 default profile
+	legacy := `{"modem_host":"192.168.1.1","modem_port":"23","modem_user":"root","modem_pass":"Secret1","ingest_addr":"192.168.1.254:9900"}`
+	if err := os.WriteFile(cfgPath, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c1 := LoadAppConfig()
+	if len(c1.Profiles) != 1 || c1.ActiveProfileID != "default" || c1.ModemPass != "Secret1" {
+		t.Fatalf("legacy migration failed: %+v", c1)
+	}
+
+	// 2. Add second F7015TV3 on duplicate IP 192.168.1.1 with bind_iface eth2
+	c2, p2, err := UpsertModemProfile(ModemProfile{
+		Name:       "电信宽带2 F7015TV3",
+		ModemHost:  "192.168.1.1",
+		ModemPort:  "23",
+		ModemUser:  "root",
+		ModemPass:  "Secret2",
+		BindIface:  "eth2",
+		IngestAddr: "192.168.1.253:9900",
+	}, true)
+	if err != nil {
+		t.Fatalf("upsert 2nd profile failed: %v", err)
+	}
+	if len(c2.Profiles) != 2 || c2.ActiveProfileID != p2.ID || c2.BindIface != "eth2" || c2.ModemPass != "Secret2" {
+		t.Fatalf("unexpected 2nd profile state: %+v", c2)
+	}
+
+	// 3. Edit 2nd profile with blank password -> preserves existing Secret2
+	c3, _, err := UpsertModemProfile(ModemProfile{
+		ID:        p2.ID,
+		Name:      "副线光猫",
+		ModemHost: "192.168.2.1",
+		ModemPort: "23",
+		ModemUser: "root",
+		ModemPass: "",
+		BindIface: "eth2",
+	}, true)
+	if err != nil {
+		t.Fatalf("update 2nd profile failed: %v", err)
+	}
+	if c3.ModemPass != "Secret2" || c3.ModemHost != "192.168.2.1" {
+		t.Fatalf("expected Secret2 preserved and host updated, got %+v", c3)
+	}
+
+	// 4. Reject invalid bind_iface
+	if _, _, err := UpsertModemProfile(ModemProfile{
+		Name:      "bad",
+		ModemHost: "192.168.3.1",
+		ModemUser: "root",
+		BindIface: "eth1;reboot",
+	}, false); err == nil {
+		t.Fatalf("expected invalid bind_iface to be rejected")
+	}
+
+	// 5. Switch back to default profile and confirm top-level fields sync
+	c4, _, err := SelectActiveModemProfile("default")
+	if err != nil {
+		t.Fatalf("select default failed: %v", err)
+	}
+	if c4.ActiveProfileID != "default" || c4.ModemHost != "192.168.1.1" || c4.ModemPass != "Secret1" || c4.BindIface != "" {
+		t.Fatalf("expected switch to default, got %+v", c4)
+	}
+
+	// 6. Delete active profile -> falls back to remaining profile; deleting last profile fails
+	c5, err := DeleteModemProfile("default")
+	if err != nil {
+		t.Fatalf("delete default failed: %v", err)
+	}
+	if len(c5.Profiles) != 1 || c5.ActiveProfileID != p2.ID {
+		t.Fatalf("expected fallback to p2, got %+v", c5)
+	}
+	if _, err := DeleteModemProfile(p2.ID); err == nil {
+		t.Fatalf("expected deleting last profile to fail")
+	}
+}
+
+func TestParseFleetPollOutput(t *testing.T) {
+	raw := `@@MODEL@@
+<DM name="ModelName" val="F7015TV3"/>
+@@TEMP@@
+SoC temperature: 56 C
+@@OPT@@
+TXPower: 18000
+RXPower: 250
+@@PON@@
+PON_STAT: O5 (Registered)
+@@UP@@
+86412.50 170000.00
+@@LAN@@
+eth0: 2500Mbps Full UP
+`
+	model, pon, lan, tempC, rx, tx, up := parseFleetPollOutput(raw)
+	if model != "F7015TV3" || !strings.Contains(pon, "Registered") || tempC != 56 || up != 86412 || !strings.Contains(lan, "2500Mbps") {
+		t.Fatalf("unexpected fleet parse: model=%q pon=%q lan=%q temp=%v up=%d", model, pon, lan, tempC, up)
+	}
+	if rx >= 0 || tx <= 0 {
+		t.Fatalf("unexpected optical power rx=%v tx=%v", rx, tx)
 	}
 }

@@ -30,12 +30,12 @@ OpenWrt / iStoreOS 软路由用的中兴光猫 LuCI 控制面板，通过 Telnet
 - **`.run`（推荐）**：iStoreOS 可直接在商店「手动安装」拖入；SSH 安装：
 
   ```sh
-  sh /tmp/luci-app-modem-probe_1.1.1_x86_64.run
-  # 卸载：sh /tmp/luci-app-modem-probe_1.1.1_x86_64.run --uninstall
+  sh /tmp/luci-app-modem-probe_1.2.0_x86_64.run
+  # 卸载：sh /tmp/luci-app-modem-probe_1.2.0_x86_64.run --uninstall
   ```
 
-- **`.apk`（OpenWrt 25.12+ / apk 版系统）**：`apk add --allow-untrusted /tmp/luci-app-modem-probe_1.1.1_x86_64.apk`
-- **`.ipk`（传统 opkg 系统）**：`opkg install /tmp/luci-app-modem-probe_1.1.1_x86_64.ipk`
+- **`.apk`（OpenWrt 25.12+ / apk 版系统）**：`apk add --allow-untrusted /tmp/luci-app-modem-probe_1.2.0_x86_64.apk`
+- **`.ipk`（传统 opkg 系统）**：`opkg install /tmp/luci-app-modem-probe_1.2.0_x86_64.ipk`
 
 装完刷新浏览器，打开 **服务 → 光猫控制面板 → 连接设置**，填入光猫 IP、Telnet 端口和账号密码保存连接即可（回连监听地址可留空，由软路由自动探测；配置保存在 `/etc/modem-probe/config.json`，权限 `0600`）。
 
@@ -70,6 +70,7 @@ uci commit firewall
 
 ## 主要功能
 
+- **多光猫管理（双宽带 / 多 WAN）**：在「连接设置」添加多台光猫后，总览页会自动并排显示所有光猫的在线状态、PON、光功率和温度，顶部栏支持一键切换当前操作的光猫；若多台光猫管理 IP 相同（如均为 `192.168.1.1`），支持按光猫指定出口网卡（`SO_BINDTODEVICE`，如 `eth1` / `eth2`）独立连接。
 - **状态与插件管理**：查看光功率、温度、CPU / 内存；扫描并停用光猫内置运营商插件（电信 SAF 架构支持临时杀进程与禁用自启，支持一键还原）。
 - **配置管理与快照**：基于 `sendcmd 1 DB` 修改 WAN、桥接、VLAN、TR069、LOID 等，支持快照备份与回滚；平时运行默认不写光猫闪存。
 - **网页 Telnet 终端**：内置 WebSocket 转 Telnet 代理，直接在浏览器敲光猫命令。

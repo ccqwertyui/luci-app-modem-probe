@@ -71,15 +71,19 @@ func runDaemon() {
 
 	store := NewStore(logDir, 1500, 10*1024*1024) // 10MB ephemeral RAM log
 	modem := NewModemClient(cfg.ModemHost, cfg.ModemPort, cfg.ModemUser, cfg.ModemPass, lanAddr)
+	modem.UpdateConnection(cfg)
+	fleet := NewModemFleet()
 	sandbox := NewDeviceSandbox(modem)
 	lab := NewKernelLab(modem)
 	sandbox.StartLandingServer()
 
-	// Background poller: hardware metrics + safety sentinel + ebtables/dnscheat/sandbox/lab expiry watchdogs
+	// Background poller: hardware metrics + multi-modem fleet + safety sentinel + expiry watchdogs
 	go func() {
 		modem.PollMetrics()
 		modem.ProbeCapabilities()
+		fleet.PollInactive(LoadAppConfig())
 		tickPoll := time.NewTicker(8 * time.Second)
+		tickFleet := time.NewTicker(20 * time.Second)
 		tickExp := time.NewTicker(2 * time.Second)
 		for {
 			select {
@@ -88,6 +92,8 @@ func runDaemon() {
 				lab.RefreshHRedirStat()
 				lab.RefreshPktPolicyStat()
 				lab.RefreshSafeCatStat()
+			case <-tickFleet.C:
+				fleet.PollInactive(LoadAppConfig())
 			case <-tickExp.C:
 				modem.ExpireEbtRules()
 				modem.ExpireDnsCheat()
@@ -154,10 +160,12 @@ func runDaemon() {
 		if r.URL.Query().Get("refresh") == "1" {
 			modem.PollMetrics()
 		}
+		curCfg := LoadAppConfig()
 		snap := modem.Snapshot()
 		snap["summary"] = store.Summary()
 		snap["sandbox"] = sandbox.Status()
 		snap["lab"] = lab.Status(false)
+		snap["fleet"] = fleet.Snapshot(curCfg, modem)
 		writeJSON(w, 200, snap)
 	})
 
@@ -567,6 +575,126 @@ func runDaemon() {
 		writeJSON(w, 200, res)
 	})
 
+	// 6f. Multi-Modem Profile CRUD & Fleet Refresh APIs (dual-WAN / multi-ONT support)
+	mux.HandleFunc("/api/profiles/list", func(w http.ResponseWriter, r *http.Request) {
+		c := LoadAppConfig()
+		writeJSON(w, 200, map[string]interface{}{
+			"ok":     true,
+			"config": c.Redacted(),
+			"fleet":  fleet.Snapshot(c, modem),
+		})
+	})
+
+	mux.HandleFunc("/api/profiles/upsert", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ModemProfile
+			Activate *bool `json:"activate"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		activate := true
+		if req.Activate != nil {
+			activate = *req.Activate
+		}
+		saved, prof, err := UpsertModemProfile(req.ModemProfile, activate)
+		if err != nil {
+			writeJSON(w, 200, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		var caps ModemCapabilities
+		if saved.ActiveProfileID == prof.ID {
+			modem.UpdateConnection(saved)
+			_ = ingestMgr.EnsureListening(resolveIngestHostPort(saved))
+			modem.PollMetrics()
+			caps = modem.ProbeCapabilities()
+		} else {
+			modem.stateMu.RLock()
+			caps = modem.caps
+			modem.stateMu.RUnlock()
+		}
+		fleet.PollInactive(saved)
+		writeJSON(w, 200, map[string]interface{}{
+			"ok":      true,
+			"profile": prof.ID,
+			"config":  saved.Redacted(),
+			"caps":    caps,
+			"fleet":   fleet.Snapshot(saved, modem),
+		})
+	})
+
+	mux.HandleFunc("/api/profiles/select", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID string `json:"id"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 2048)).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		saved, prof, err := SelectActiveModemProfile(req.ID)
+		if err != nil {
+			writeJSON(w, 200, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		modem.UpdateConnection(saved)
+		_ = ingestMgr.EnsureListening(resolveIngestHostPort(saved))
+		modem.PollMetrics()
+		caps := modem.ProbeCapabilities()
+		go fleet.PollInactive(saved)
+		writeJSON(w, 200, map[string]interface{}{
+			"ok":      true,
+			"profile": prof.ID,
+			"config":  saved.Redacted(),
+			"caps":    caps,
+			"fleet":   fleet.Snapshot(saved, modem),
+		})
+	})
+
+	mux.HandleFunc("/api/profiles/delete", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID string `json:"id"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 2048)).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		prevID := LoadAppConfig().ActiveProfileID
+		saved, err := DeleteModemProfile(req.ID)
+		if err != nil {
+			writeJSON(w, 200, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		fleet.Prune(saved)
+		var caps ModemCapabilities
+		if prevID != saved.ActiveProfileID {
+			modem.UpdateConnection(saved)
+			_ = ingestMgr.EnsureListening(resolveIngestHostPort(saved))
+			modem.PollMetrics()
+			caps = modem.ProbeCapabilities()
+		} else {
+			modem.stateMu.RLock()
+			caps = modem.caps
+			modem.stateMu.RUnlock()
+		}
+		writeJSON(w, 200, map[string]interface{}{
+			"ok":     true,
+			"config": saved.Redacted(),
+			"caps":   caps,
+			"fleet":  fleet.Snapshot(saved, modem),
+		})
+	})
+
+	mux.HandleFunc("/api/fleet/refresh", func(w http.ResponseWriter, r *http.Request) {
+		c := LoadAppConfig()
+		modem.PollMetrics()
+		fleet.PollInactive(c)
+		writeJSON(w, 200, map[string]interface{}{
+			"ok":    true,
+			"fleet": fleet.Snapshot(c, modem),
+		})
+	})
+
 	// 7. Broadband DNS hijack self-check
 	mux.HandleFunc("/api/dns/check", func(w http.ResponseWriter, r *http.Request) {
 		domain := r.URL.Query().Get("domain")
@@ -922,6 +1050,16 @@ func runAPI(args []string) {
 		out, err = callLocal("POST", "/api/config/test", nil)
 	case "cfg_allow_ingest":
 		out, err = callLocal("POST", "/api/config/allow_ingest", []byte(arg1))
+	case "profiles_list":
+		out, err = callLocal("GET", "/api/profiles/list", nil)
+	case "profile_upsert":
+		out, err = callLocal("POST", "/api/profiles/upsert", []byte(arg1))
+	case "profile_select":
+		out, err = callLocal("POST", "/api/profiles/select", []byte(arg1))
+	case "profile_delete":
+		out, err = callLocal("POST", "/api/profiles/delete", []byte(arg1))
+	case "fleet_refresh":
+		out, err = callLocal("POST", "/api/fleet/refresh", nil)
 	case "dns_check":
 		out, err = callLocal("GET", "/api/dns/check?domain="+url.QueryEscape(arg1), nil)
 	case "clear_logs":
