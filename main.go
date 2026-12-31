@@ -256,7 +256,8 @@ func runDaemon() {
 
 	mux.HandleFunc("/api/ebt/verify", func(w http.ResponseWriter, r *http.Request) {
 		domain := r.URL.Query().Get("domain")
-		rep := RunModemEbtVerify(domain, modem.host)
+		host, _, _, _, _, _ := modem.connParams()
+		rep := RunModemEbtVerify(domain, host)
 		modem.PollMetrics()
 		writeJSON(w, 200, rep)
 	})

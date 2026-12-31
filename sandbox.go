@@ -230,10 +230,14 @@ func (s *DeviceSandbox) Start(req SandboxStartReq) (map[string]interface{}, erro
 
 	ipStr := strings.TrimSpace(req.TargetIP)
 	modemHost := "192.168.1.1"
-	if s.modem != nil && s.modem.host != "" {
-		modemHost = s.modem.host
+	bindIface := ""
+	if s.modem != nil {
+		if h, _, _, _, bi, _ := s.modem.connParams(); h != "" {
+			modemHost = h
+			bindIface = bi
+		}
 	}
-	if !isPrivateLanIPv4(ipStr) || ipStr == modemHost || ipStr == detectRouteLocalIP(modemHost) {
+	if !isPrivateLanIPv4(ipStr) || ipStr == modemHost || ipStr == detectRouteLocalIPFor(modemHost, bindIface) {
 		return nil, errors.New("请选择有效的内网终端 IPv4 地址（不能是光猫或软路由自身）")
 	}
 
@@ -294,10 +298,7 @@ func (s *DeviceSandbox) Start(req SandboxStartReq) (map[string]interface{}, erro
 		return nil, fmt.Errorf("监听测试转发端口 :%d 失败: %v", sandboxListenPort, err)
 	}
 
-	modemIP := "192.168.1.1"
-	if s.modem != nil && s.modem.host != "" {
-		modemIP = s.modem.host
-	}
+	modemIP := modemHost
 	// Install strictly device-scoped nftables rules
 	if err := installSandboxNftRules(ipStr, mac, modemIP, req.BlockDoT853, req.CustomLanding); err != nil {
 		_ = pc.Close()
@@ -592,8 +593,10 @@ func (s *DeviceSandbox) handleQuery(pc *net.UDPConn, clientAddr *net.UDPAddr, pk
 	rewriteTTL := s.rewriteTTL5s
 	bypassProbe := s.bypassCaptiveProbe
 	modemIP := "192.168.1.1"
-	if s.modem != nil && s.modem.host != "" {
-		modemIP = s.modem.host
+	if s.modem != nil {
+		if h, _, _, _, _, _ := s.modem.connParams(); h != "" {
+			modemIP = h
+		}
 	}
 	s.mu.Unlock()
 

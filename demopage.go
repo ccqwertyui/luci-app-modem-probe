@@ -683,8 +683,10 @@ func (s *DeviceSandbox) StartLandingServer() {
 			uriLow := strings.ToLower(r.URL.Path)
 			if strings.Contains(uriLow, "generate_204") || strings.Contains(uriLow, "hotspot-detect") || strings.Contains(uriLow, "connecttest") {
 				modemIP := "192.168.1.1"
-				if s.modem != nil && s.modem.host != "" {
-					modemIP = s.modem.host
+				if s.modem != nil {
+					if h, _, _, _, _, _ := s.modem.connParams(); h != "" {
+						modemIP = h
+					}
 				}
 				target := fmt.Sprintf("http://%s/__mp_alert?orig=%s", modemIP, url.QueryEscape(origURL))
 				redirBody := fmt.Sprintf(`<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=%s"><title>网络安全提示</title></head><body><a href="%s">点击查看安全提示</a></body></html>`, html.EscapeString(target), html.EscapeString(target))

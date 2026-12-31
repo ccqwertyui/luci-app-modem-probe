@@ -567,8 +567,9 @@ func (m *ModemClient) StartProbe() (map[string]interface{}, error) {
 	// 1. Insmod m01-b01.ko on host (read-only copy from preinstall)
 	// 2. Inside SAF /tmp/my_b01 (pure RAM), pull sanitized init.lua + config from controller over LAN HTTP,
 	//    symlink read-only m01-b01-inner / CLI_client / m01_sig.bin, and start daemon.
-	initURL := fmt.Sprintf("http://%s/bundle/init.lua", m.ingestHost)
-	cfgURL := fmt.Sprintf("http://%s/bundle/config", m.ingestHost)
+	_, _, _, _, _, ingestHost := m.connParams()
+	initURL := fmt.Sprintf("http://%s/bundle/init.lua", ingestHost)
+	cfgURL := fmt.Sprintf("http://%s/bundle/config", ingestHost)
 
 	startScript := fmt.Sprintf(
 		"lsmod | grep -q m01_b01 || insmod /opt/upt/apps/apps/opt/preinstall/b01odmv3/files/m01-b01.ko; "+
@@ -587,7 +588,7 @@ func (m *ModemClient) StartProbe() (map[string]interface{}, error) {
 			"cd /tmp/my_b01 && (trap \"\" HUP; /tmp/my_b01/m01-b01-inner -r /tmp/my_b01 -T /tmp/my_b01/tmp -D /tmp/my_b01/data -O zhongxing_zx279133_v1 >/tmp/my_b01/tmp/run.log 2>&1 </dev/null &) && "+
 			"sleep 3 && /tmp/my_b01/CLI_client -T /tmp/my_b01/tmp \"{\\\"subtype\\\":\\\"my_reporter\\\",\\\"action\\\":\\\"write\\\",\\\"target\\\":\\\"http://%s/api/ingest\\\"}\" 2>&1 || true; "+
 			"ps | grep my_b01 | grep -v grep; ls -la /tmp/my_b01/tmp; cat /tmp/my_b01/tmp/trace.log 2>/dev/null'",
-		initURL, cfgURL, m.ingestHost,
+		initURL, cfgURL, ingestHost,
 	)
 
 	out, err := m.execTelnet(startScript, 22*time.Second)
@@ -601,7 +602,7 @@ func (m *ModemClient) StartProbe() (map[string]interface{}, error) {
 		"output":        out,
 	}
 	if err == nil && !ok {
-		res["error"] = diagnoseProbeStartFailure(metrics, out, m.ingestHost)
+		res["error"] = diagnoseProbeStartFailure(metrics, out, ingestHost)
 	}
 	return res, err
 }

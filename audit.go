@@ -478,6 +478,8 @@ func SetRouterModemIsolation(modemIP string, enable bool) RouterIsolationStatus 
 func (m *ModemClient) RunHostSecurityAudit() (HostAuditReport, error) {
 	m.stateMu.RLock()
 	wanMode := m.caps.WanModeSummary
+	modemHost := m.host
+	bindIface := m.bindIface
 	m.stateMu.RUnlock()
 	if wanMode == "" {
 		wanMode = "unknown"
@@ -485,7 +487,7 @@ func (m *ModemClient) RunHostSecurityAudit() (HostAuditReport, error) {
 	rep := HostAuditReport{
 		CheckedAt: time.Now().Unix(),
 		WanMode:   wanMode,
-		Isolation: GetRouterIsolationStatus(m.host),
+		Isolation: GetRouterIsolationStatus(modemHost),
 	}
 
 	cmd := strings.Join([]string{
@@ -507,7 +509,6 @@ func (m *ModemClient) RunHostSecurityAudit() (HostAuditReport, error) {
 	}
 	sec := splitSections(out)
 	policy, wanDrops, scPkts, scBytes := parseAuditIptablesWanDrops(sec["IPT"])
-	modemHost, _, _, _, bindIface, _ := m.connParams()
 	routerLocalIP := detectRouteLocalIPFor(modemHost, bindIface)
 
 	rep.OK = true
@@ -545,11 +546,12 @@ func (m *ModemClient) RunHostSecurityAudit() (HostAuditReport, error) {
 }
 
 func (m *ModemClient) NeutralizeMsecProbe() (HostAuditReport, error) {
+	modemHost, _, _, _, _, _ := m.connParams()
 	cmd := "killall msecprobe msecprobe-inner 2>/dev/null || true; " +
 		"ipset flush safecat 2>/dev/null || true; " +
 		"ipset flush safecatv6 2>/dev/null || true"
 	if _, err := m.execTelnet(cmd, 10*time.Second); err != nil {
-		return HostAuditReport{Error: err.Error(), Isolation: GetRouterIsolationStatus(m.host)}, err
+		return HostAuditReport{Error: err.Error(), Isolation: GetRouterIsolationStatus(modemHost)}, err
 	}
 	return m.RunHostSecurityAudit()
 }
